@@ -642,6 +642,33 @@ router.get("/me", authenticate, async (req, res) => {
   res.json({ user: req.user });
 });
 
+router.patch("/bill-header", authenticate, async (req, res) => {
+  try {
+    if (!["admin", "super_admin"].includes(req.user?.role)) {
+      return res.status(403).json({ message: "Only admins can update bill header settings" });
+    }
+    const cleanStr = (v, maxLen) => String(v ?? "").trim().slice(0, maxLen);
+    const billHeader = {
+      ownerName: cleanStr(req.body?.ownerName, 120),
+      mobile: cleanStr(req.body?.mobile, 40),
+      businessName: cleanStr(req.body?.businessName, 120),
+      address: cleanStr(req.body?.address, 240),
+    };
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user._id,
+      { $set: { billHeader } },
+      { new: true }
+    );
+    if (!updatedUser) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    invalidateAuthUserCache(req.user._id);
+    res.json({ user: updatedUser });
+  } catch (error) {
+    res.status(500).json({ message: "Error updating bill header", error: error.message });
+  }
+});
+
 /**
  * OTP-based password reset (email or phone).
  * Returns a generic message; `otpId` is only included when an account was found.

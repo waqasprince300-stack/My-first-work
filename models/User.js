@@ -106,6 +106,12 @@ const userSchema = new mongoose.Schema(
       default: [],
       select: false,
     },
+    billHeader: {
+      ownerName: { type: String, trim: true, default: "" },
+      mobile: { type: String, trim: true, default: "" },
+      businessName: { type: String, trim: true, default: "" },
+      address: { type: String, trim: true, default: "" },
+    },
     pushSubscriptions: {
       type: Array,
       default: [],

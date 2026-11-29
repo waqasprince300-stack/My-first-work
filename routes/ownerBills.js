@@ -477,6 +477,14 @@ router.get("/", async (req, res) => {
       nextDefaults.lastSabqaBaqaya = Number(latest.grandTotalBaqaya || 0);
       nextDefaults.lastBillDate = latest.date || null;
       nextDefaults.lastBillId = String(latest._id);
+      const anchorTimes = finalizedBills
+        .map((b) => new Date(b.createdAt || b.date || 0).getTime())
+        .filter((t) => Number.isFinite(t) && t > 0);
+      nextDefaults.firstBillCreatedAt = anchorTimes.length
+        ? new Date(Math.min(...anchorTimes)).toISOString()
+        : null;
+    } else {
+      nextDefaults.firstBillCreatedAt = null;
     }
 
     // Collect all payment IDs that have already been settled in existing finalized bills or legacy history
@@ -512,6 +520,49 @@ router.get("/", async (req, res) => {
     res
       .status(500)
       .json({ message: "Error fetching owner bills", error: error.message });
+  }
+});
+
+// 1b. Permanently mark historical pre-bill Received payments as settled
+router.post("/mark-legacy-settled", async (req, res) => {
+  try {
+    if (!requireAdminUser(req, res)) return;
+    const userId = getDataOwnerId(req.user);
+    const bizId = req.businessOwnerId || req.body?.businessOwnerId || req.query?.businessOwnerId;
+    const rawIds = Array.isArray(req.body?.paymentIds) ? req.body.paymentIds : [];
+    const validIds = rawIds
+      .map((id) => String(id || "").trim())
+      .filter((id) => isValidObjectId(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+
+    if (validIds.length === 0) {
+      return res.status(400).json({ message: "No valid paymentIds provided" });
+    }
+
+    const scopeQuery = {
+      _id: { $in: validIds },
+      userId,
+      type: "Received",
+      ...(bizId ? { businessOwnerId: bizId } : {}),
+    };
+
+    const result = await Payment.updateMany(scopeQuery, {
+      $set: {
+        isLegacySettled: true,
+        billedInBillNo: "legacy_settled",
+      },
+    });
+
+    if (result.modifiedCount > 0) {
+      emitOrgChange(req, "payment", { action: "updated", adminOnly: true });
+    }
+
+    res.json({ modifiedCount: Number(result.modifiedCount || 0) });
+  } catch (error) {
+    res.status(500).json({
+      message: "Error marking legacy payments settled",
+      error: error.message,
+    });
   }
 });
 
