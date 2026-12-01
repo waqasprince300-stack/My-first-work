@@ -47,6 +47,12 @@ const stripOwnership = ({
   updatedAt: _updatedAt,
   _id: _mongoId,
   id: _id,
+  __v: _version,
+  ownerBillId: _ownerBillId,
+  billedInBillNo: _billedInBillNo,
+  billedInBookNo: _billedInBookNo,
+  rejectedDate: _rejectedDate,
+  embeddedWorkspaceName: _embeddedWorkspaceName,
   ...data
 }) => data;
 const partyEditableLotFields = new Set([
@@ -174,6 +180,71 @@ const resolvePartyName = async (partyId, explicitName, userId) => {
     .select("name")
     .lean();
   return party?.name || normalizedName || "Unknown";
+};
+
+const resolveDupattaDescription = (dupattaDetails = {}) => {
+  if (dupattaDetails.description !== undefined) {
+    return dupattaDetails.description == null ? "" : String(dupattaDetails.description);
+  }
+  if (dupattaDetails.notes !== undefined) {
+    return dupattaDetails.notes == null ? "" : String(dupattaDetails.notes);
+  }
+  return undefined;
+};
+
+/**
+ * Copy independent Dupatta fields onto a creation or update object so Dupatta
+ * lots never inherit or overwrite Main lot descriptions/notes.
+ */
+const applyDupattaDetails = async (
+  target,
+  dupattaDetails = {},
+  userId,
+  { isCreation = false } = {},
+) => {
+  if (isCreation || dupattaDetails.partyId !== undefined) {
+    target.partyId = dupattaDetails.partyId ? String(dupattaDetails.partyId).trim() : "";
+    if (target.partyId) {
+      target.partyName = await resolvePartyName(target.partyId, dupattaDetails.partyName, userId);
+    } else {
+      target.partyName = "Unknown";
+      if (isCreation) {
+        target.status = "pending";
+        target.dispatchDate = null;
+        target.dispatchedAt = null;
+        target.pendingReviewSubmittedAt = null;
+        target.completionApprovedAt = null;
+        target.receivedBackDate = null;
+      }
+    }
+  }
+  const dupRate = toFiniteNonNeg(dupattaDetails.rate);
+  if (dupRate !== null) target.rate = dupRate;
+  const dupFabric =
+    dupattaDetails.fabric === "__custom"
+      ? dupattaDetails.customFabric || ""
+      : dupattaDetails.fabric || "";
+  if (dupFabric) {
+    target.fabric = dupFabric;
+    target.itemType = dupFabric;
+  }
+  if (isCreation && dupattaDetails.customFabric !== undefined) {
+    target.customFabric = dupattaDetails.customFabric || "";
+  }
+  const dupQty = toFiniteNonNeg(dupattaDetails.quantity);
+  if (dupQty !== null) {
+    target.quantity = dupQty;
+    target.pieces = dupQty;
+  }
+  const dupDescription = resolveDupattaDescription(dupattaDetails);
+  if (dupDescription !== undefined) {
+    target.description = dupDescription;
+    target.notes = dupDescription;
+  } else if (isCreation) {
+    target.description = "";
+    target.notes = "";
+  }
+  return dupDescription !== undefined;
 };
 
 const normalizeLotPayload = async (payload, userId, businessOwnerId) => {
@@ -381,6 +452,12 @@ const normalizeLotUpdatePayload = async (payload, userId) => {
     normalized.receivedBackDate = toDateOrNull(payload.receivedBackDate);
   }
 
+  if (payload.description !== undefined) {
+    normalized.description = payload.description == null ? "" : String(payload.description);
+    if (payload.notes === undefined) {
+      normalized.notes = normalized.description;
+    }
+  }
   if (payload.rejectionNote !== undefined) {
     normalized.rejectionNote = String(payload.rejectionNote || "").trim();
   }
@@ -951,30 +1028,8 @@ router.post("/", async (req, res) => {
         payload.isRework,
       );
 
-      // Apply Dupatta Specific Details
-      dupattaLotData.partyId = dupattaDetails.partyId ? String(dupattaDetails.partyId).trim() : "";
-      if (dupattaLotData.partyId) {
-        dupattaLotData.partyName = await resolvePartyName(dupattaLotData.partyId, dupattaDetails.partyName, userId);
-      } else {
-        dupattaLotData.partyName = "Unknown";
-        dupattaLotData.status = "pending";
-        dupattaLotData.dispatchDate = null;
-        dupattaLotData.dispatchedAt = null;
-        dupattaLotData.pendingReviewSubmittedAt = null;
-        dupattaLotData.completionApprovedAt = null;
-        dupattaLotData.receivedBackDate = null;
-      }
-      const dupRate = toFiniteNonNeg(dupattaDetails.rate);
-      if (dupRate !== null) dupattaLotData.rate = dupRate;
-      if (dupattaDetails.fabric) {
-        dupattaLotData.fabric = dupattaDetails.fabric;
-        dupattaLotData.itemType = dupattaDetails.fabric;
-      }
-      const dupQty = toFiniteNonNeg(dupattaDetails.quantity);
-      if (dupQty !== null) {
-        dupattaLotData.quantity = dupQty;
-        dupattaLotData.pieces = dupQty;
-      }
+      // Apply Dupatta Specific Details (independent party, fabric, pieces, description/notes)
+      await applyDupattaDetails(dupattaLotData, dupattaDetails, userId, { isCreation: true });
 
       const dupBill = toFiniteNonNeg(dupattaDetails.billAmount) ?? 0;
       // Handle Combined vs Separate Billing
@@ -1312,6 +1367,11 @@ router.patch("/:id", async (req, res) => {
         receivedBackDate: null,
         pendingReviewSubmittedAt: null,
         completionApprovedAt: null,
+        rejectedDate: null,
+        ownerBillId: null,
+        billedInBillNo: null,
+        billedInBookNo: null,
+        rate: 0,
         rejectionNote: ""
       };
 
@@ -1324,23 +1384,12 @@ router.patch("/:id", async (req, res) => {
       dupattaLotData.lotNumber = formattedLotNum;
       dupattaLotData.lotNo = formattedLotNum;
 
-      dupattaLotData.partyId = dupattaDetails.partyId ? String(dupattaDetails.partyId).trim() : "";
-      if (dupattaLotData.partyId) {
-        dupattaLotData.partyName = await resolvePartyName(dupattaLotData.partyId, dupattaDetails.partyName, userId);
-      } else {
-        dupattaLotData.partyName = "Unknown";
-      }
-      const dupRate = toFiniteNonNeg(dupattaDetails.rate);
-      if (dupRate !== null) dupattaLotData.rate = dupRate;
-      if (dupattaDetails.fabric) {
-        dupattaLotData.fabric = dupattaDetails.fabric;
-        dupattaLotData.itemType = dupattaDetails.fabric;
-      }
-      const dupQty = toFiniteNonNeg(dupattaDetails.quantity);
-      if (dupQty !== null) {
-        dupattaLotData.quantity = dupQty;
-        dupattaLotData.pieces = dupQty;
-      }
+      const hasExplicitDupattaDescription = await applyDupattaDetails(
+        dupattaLotData,
+        dupattaDetails,
+        userId,
+        { isCreation: true },
+      );
 
       const dupBill = toFiniteNonNeg(dupattaDetails.billAmount) ?? 0;
       if (effectiveBillingChoice === "combined") {
@@ -1376,7 +1425,7 @@ router.patch("/:id", async (req, res) => {
 
       if (existingDupatta) {
         payload.linkedLotId = existingDupatta._id;
-        pendingRelinkDupatta = { existingDupatta, dupattaLotData };
+        pendingRelinkDupatta = { existingDupatta, dupattaLotData, hasExplicitDupattaDescription };
       } else {
         await ensureLotNumberUniqueInCollection(
           userId,
@@ -1401,25 +1450,7 @@ router.patch("/:id", async (req, res) => {
         dupattaUpdateData.ownerBillingChoice = effectiveBillingChoice;
       }
 
-      if (dupattaDetails.partyId !== undefined) {
-        dupattaUpdateData.partyId = dupattaDetails.partyId ? String(dupattaDetails.partyId).trim() : "";
-        if (dupattaUpdateData.partyId) {
-          dupattaUpdateData.partyName = await resolvePartyName(dupattaUpdateData.partyId, dupattaDetails.partyName, userId);
-        } else {
-          dupattaUpdateData.partyName = "Unknown";
-        }
-      }
-      const dupRate = toFiniteNonNeg(dupattaDetails.rate);
-      if (dupRate !== null) dupattaUpdateData.rate = dupRate;
-      if (dupattaDetails.fabric) {
-        dupattaUpdateData.fabric = dupattaDetails.fabric;
-        dupattaUpdateData.itemType = dupattaDetails.fabric;
-      }
-      const dupQty = toFiniteNonNeg(dupattaDetails.quantity);
-      if (dupQty !== null) {
-        dupattaUpdateData.quantity = dupQty;
-        dupattaUpdateData.pieces = dupQty;
-      }
+      await applyDupattaDetails(dupattaUpdateData, dupattaDetails, userId);
 
       const hasDupattaBill =
         Object.prototype.hasOwnProperty.call(dupattaDetails, "billAmount") &&
@@ -1464,10 +1495,6 @@ router.patch("/:id", async (req, res) => {
 
       if (payload.designNo !== undefined) {
         dupattaUpdateData.designNo = payload.designNo;
-      }
-
-      if (payload.description !== undefined) {
-        dupattaUpdateData.description = payload.description;
       }
 
       if (payload.colors !== undefined) {
@@ -1590,7 +1617,7 @@ router.patch("/:id", async (req, res) => {
     }
 
     if (pendingRelinkDupatta) {
-      const { existingDupatta, dupattaLotData } = pendingRelinkDupatta;
+      const { existingDupatta, dupattaLotData, hasExplicitDupattaDescription } = pendingRelinkDupatta;
       existingDupatta.linkedLotId = lot._id;
       if (dupattaLotData.ownerBillingChoice !== undefined) existingDupatta.ownerBillingChoice = dupattaLotData.ownerBillingChoice;
       if (dupattaLotData.partyId !== undefined) existingDupatta.partyId = dupattaLotData.partyId;
@@ -1607,6 +1634,10 @@ router.patch("/:id", async (req, res) => {
       if (dupattaLotData.billAmount !== undefined) {
         existingDupatta.billAmount = dupattaLotData.billAmount;
         existingDupatta.totalAmount = dupattaLotData.totalAmount;
+      }
+      if (hasExplicitDupattaDescription) {
+        existingDupatta.description = dupattaLotData.description;
+        existingDupatta.notes = dupattaLotData.notes;
       }
       await existingDupatta.save();
       await syncPartyLedgerForLot(existingDupatta.toObject({ virtuals: true }), userId, effectiveBizOwnerId);
