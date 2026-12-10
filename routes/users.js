@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const { invalidateAuthUserCache } = require("../middleware/auth");
 const User = require("../models/User");
 const Party = require("../models/Party");
+const BusinessOwner = require("../models/BusinessOwner");
 const { disconnectUserSockets, emitOrgChange } = require("../utils/realtime");
 const { deletePartyUserLoginOnly } = require("../utils/userLifecycle");
 const {
@@ -140,10 +141,10 @@ router.patch(
           .json({ message: "You cannot approve your own account here" });
       }
 
-      if (user.role !== "party" || user.status !== "pending") {
+      if (user.role !== "party" || !["pending", "rejected"].includes(user.status)) {
         return res
           .status(400)
-          .json({ message: "This action only applies to pending party users" });
+          .json({ message: "This action only applies to pending or rejected party users" });
       }
 
       if (String(user.pendingForAdminId) !== String(req.user._id)) {
@@ -330,6 +331,42 @@ router.patch("/:id/enable", async (req, res) => {
         .json({ message: "Only disabled party users can be re-enabled" });
     }
 
+    const cleanPartyId = String(user.partyId || "").trim();
+    const cleanPartyName = String(user.partyName || "").trim();
+    if (!cleanPartyId || cleanPartyName === "Unknown (deleted)") {
+      return res.status(400).json({
+        message:
+          "Cannot enable a party user whose assigned party has been deleted. Assign an active party first.",
+      });
+    }
+    const linkedParty = await findAdminParty(req.user._id, cleanPartyId);
+    if (!linkedParty) {
+      return res.status(400).json({
+        message:
+          "Cannot enable a party user whose assigned party is deleted or in trash. Assign an active party first.",
+      });
+    }
+    const checkBizId = String(user.businessOwnerId || "").trim();
+    if (
+      user.disabledReason === "workspace_deleted" ||
+      (checkBizId && mongoose.Types.ObjectId.isValid(checkBizId))
+    ) {
+      const bizExists = checkBizId && mongoose.Types.ObjectId.isValid(checkBizId)
+        ? await BusinessOwner.exists({
+            _id: checkBizId,
+            userId: req.user._id,
+            deletedAt: null,
+          })
+        : false;
+      if (!bizExists) {
+        return res.status(400).json({
+          message:
+            "Cannot enable a party user whose assigned workspace is in trash or deleted. Restore the workspace first.",
+        });
+      }
+    }
+
+    user.partyName = linkedParty.name;
     user.status = "approved";
     user.disabledAt = null;
     user.disabledReason = "";

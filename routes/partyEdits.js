@@ -15,8 +15,11 @@ const {
   requireAdminUser,
   isTenantAdmin,
   stripPrivatePartyEditFieldsForParty,
-  toAggregateObjectIdMatch,
 } = require("../utils/access");
+const {
+  syncPartyEditMediaFlagsOnWrite,
+  resolvePartyEditsMediaMeta,
+} = require("../utils/partyEditMeta");
 const { parsePaginationQuery, paginatedJson } = require("../utils/pagination");
 const { emitOrgChange } = require("../utils/realtime");
 const {
@@ -252,71 +255,8 @@ const pickPartyEditPatch = (body) => {
 };
 
 /** Attach hasReceipt / voice / lotImagesCount without shipping base64 blobs. */
-async function attachPartyEditImageMeta(filter, rows) {
-  if (!Array.isArray(rows) || rows.length === 0) {
-    return (rows || []).map((p) => ({ ...p, id: String(p._id || p.id) }));
-  }
-  const [withReceipt, withPartyVoice, withAdminVoice, imageMeta] = await Promise.all([
-    PartyEdit.find({
-      ...filter,
-      receipt: { $exists: true, $nin: ["", null] },
-    })
-      .select("_id")
-      .lean(),
-    PartyEdit.find({
-      ...filter,
-      partyVoiceNote: { $exists: true, $nin: ["", null] },
-    })
-      .select("_id")
-      .lean(),
-    PartyEdit.find({
-      ...filter,
-      adminVoiceNote: { $exists: true, $nin: ["", null] },
-    })
-      .select("_id")
-      .lean(),
-    PartyEdit.aggregate([
-      { $match: toAggregateObjectIdMatch(filter) },
-      {
-        $project: {
-          _id: 1,
-          lotImagesCount: { $size: { $ifNull: ["$lotImages", []] } },
-        },
-      },
-    ]),
-  ]);
-  const receiptIds = new Set(withReceipt.map((d) => String(d._id)));
-  const partyVoiceIds = new Set(withPartyVoice.map((d) => String(d._id)));
-  const adminVoiceIds = new Set(withAdminVoice.map((d) => String(d._id)));
-  const countById = new Map(
-    imageMeta.map((d) => [String(d._id), Number(d.lotImagesCount) || 0]),
-  );
-  return rows.map((doc) => {
-    const id = String(doc._id || doc.id);
-    const lotImagesCount = Array.isArray(doc.lotImages)
-      ? doc.lotImages.length
-      : countById.get(id) || 0;
-    return {
-      ...doc,
-      id,
-      hasReceipt:
-        typeof doc.receipt === "string" && doc.receipt.trim() !== ""
-          ? true
-          : receiptIds.has(id),
-      hasPartyVoiceNote:
-        typeof doc.partyVoiceNote === "string" &&
-        doc.partyVoiceNote.trim() !== ""
-          ? true
-          : partyVoiceIds.has(id),
-      hasAdminVoiceNote:
-        typeof doc.adminVoiceNote === "string" &&
-        doc.adminVoiceNote.trim() !== ""
-          ? true
-          : adminVoiceIds.has(id),
-      hasLotImages: lotImagesCount > 0,
-      lotImagesCount,
-    };
-  });
+async function attachPartyEditImageMeta(_filter, rows) {
+  return resolvePartyEditsMediaMeta(PartyEdit, rows);
 }
 
 /** Max lot pictures = number of colors on the lot (minimum 1). */
@@ -698,6 +638,7 @@ router.post("/", async (req, res) => {
         return res.status(400).json({ message: lotImagesError });
       }
     }
+    syncPartyEditMediaFlagsOnWrite(payload, existingDoc, { fillDefaults: true });
     const savedPartyEdit = existingDoc
       ? await PartyEdit.findOneAndUpdate(
           { _id: existingDoc._id },
@@ -822,9 +763,11 @@ router.patch("/:id", async (req, res) => {
         return res.status(400).json({ message: lotImagesError });
       }
     }
+    const cleanPatch = stripOwnership(patch);
+    syncPartyEditMediaFlagsOnWrite(cleanPatch, existing, { fillDefaults: false });
     const partyEdit = await PartyEdit.findOneAndUpdate(
       accessFilter,
-      stripOwnership(patch),
+      cleanPatch,
       { new: true, runValidators: true },
     );
     if (!partyEdit) {
@@ -986,6 +929,7 @@ router.put("/lot/:lotId", async (req, res) => {
       userId,
       businessOwnerId,
     };
+    syncPartyEditMediaFlagsOnWrite(data, existingPe, { fillDefaults: !existingPe });
     const unset = {};
     if (
       Object.prototype.hasOwnProperty.call(data, "pendingRevision") &&

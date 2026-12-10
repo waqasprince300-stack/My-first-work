@@ -84,11 +84,41 @@ const partyEditSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    hasReceipt: {
+      type: Boolean,
+    },
+    hasPartyVoiceNote: {
+      type: Boolean,
+    },
+    hasAdminVoiceNote: {
+      type: Boolean,
+    },
+    lotImagesCount: {
+      type: Number,
+    },
   },
   {
     timestamps: true,
   },
 );
+
+partyEditSchema.pre("save", function (next) {
+  if (this.isNew || this.isModified("receipt")) {
+    this.hasReceipt = typeof this.receipt === "string" && this.receipt.trim() !== "";
+  }
+  if (this.isNew || this.isModified("partyVoiceNote")) {
+    this.hasPartyVoiceNote =
+      typeof this.partyVoiceNote === "string" && this.partyVoiceNote.trim() !== "";
+  }
+  if (this.isNew || this.isModified("adminVoiceNote")) {
+    this.hasAdminVoiceNote =
+      typeof this.adminVoiceNote === "string" && this.adminVoiceNote.trim() !== "";
+  }
+  if (this.isNew || this.isModified("lotImages")) {
+    this.lotImagesCount = Array.isArray(this.lotImages) ? this.lotImages.length : 0;
+  }
+  next();
+});
 
 partyEditSchema.index({ userId: 1, businessOwnerId: 1, lotId: 1 });
 partyEditSchema.index({ userId: 1, lotId: 1 });

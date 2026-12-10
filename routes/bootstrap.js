@@ -19,8 +19,8 @@ const {
   stripPrivateLotFieldsForParty,
   stripPrivatePartyEditFieldsForParty,
   stripPrivatePaymentFieldsForParty,
-  toAggregateObjectIdMatch,
 } = require("../utils/access");
+const { resolvePartyEditsMediaMeta } = require("../utils/partyEditMeta");
 
 const mapPayment = (doc) => ({ ...doc, id: String(doc._id) });
 const mapOwner = (doc) => ({ ...doc, id: String(doc._id) });
@@ -97,56 +97,10 @@ async function fetchPartyEdits(
   if (receiptSelect) query = query.select(receiptSelect);
   const rows = await query.lean();
 
-  // When base64 media blobs are excluded, still tell the client which lots have a bill,
-  // voice notes, or lot pictures so the UI can show badges without downloading blobs.
+  // When base64 media blobs are excluded, resolve metadata flags from persisted booleans/counts
+  // (zero extra DB queries), lazily backfilling any legacy docs without persisted flags.
   if (receiptSelect) {
-    const [withReceipt, withPartyVoice, withAdminVoice, imageMeta] = await Promise.all([
-      PartyEdit.find({
-        ...filter,
-        receipt: { $exists: true, $nin: ["", null] },
-      })
-        .select("_id")
-        .lean(),
-      PartyEdit.find({
-        ...filter,
-        partyVoiceNote: { $exists: true, $nin: ["", null] },
-      })
-        .select("_id")
-        .lean(),
-      PartyEdit.find({
-        ...filter,
-        adminVoiceNote: { $exists: true, $nin: ["", null] },
-      })
-        .select("_id")
-        .lean(),
-      PartyEdit.aggregate([
-        { $match: toAggregateObjectIdMatch(filter) },
-        {
-          $project: {
-            _id: 1,
-            lotImagesCount: { $size: { $ifNull: ["$lotImages", []] } },
-          },
-        },
-      ]),
-    ]);
-    const receiptIds = new Set(withReceipt.map((d) => String(d._id)));
-    const partyVoiceIds = new Set(withPartyVoice.map((d) => String(d._id)));
-    const adminVoiceIds = new Set(withAdminVoice.map((d) => String(d._id)));
-    const countById = new Map(
-      imageMeta.map((d) => [String(d._id), Number(d.lotImagesCount) || 0]),
-    );
-    return rows.map((doc) => {
-      const idStr = String(doc._id);
-      const lotImagesCount = countById.get(idStr) || 0;
-      return {
-        ...mapPartyEdit(doc),
-        hasReceipt: receiptIds.has(idStr),
-        hasPartyVoiceNote: partyVoiceIds.has(idStr),
-        hasAdminVoiceNote: adminVoiceIds.has(idStr),
-        hasLotImages: lotImagesCount > 0,
-        lotImagesCount,
-      };
-    });
+    return resolvePartyEditsMediaMeta(PartyEdit, rows);
   }
 
   return rows.map((doc) => {
@@ -279,34 +233,6 @@ router.get("/", async (req, res) => {
         businessOwners.map((owner) => [String(owner._id), owner.name]),
       );
 
-      if (minimal) {
-        const [parties, reportingLots, reportingPayments, reportingPartyEdits] =
-          await Promise.all([
-            Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
-            fetchGhausiaLots(
-              req,
-              { scopeAll: true, partyScopeAll: false },
-              ownerNameMap,
-            ),
-            fetchPayments(req, { scopeAll: true, partyScopeAll: false }),
-            fetchPartyEdits(
-              req,
-              { scopeAll: true, partyScopeAll: false },
-              receiptSelect,
-            ),
-          ]);
-
-        return res.json({
-          businessOwners: businessOwners.map(mapOwner),
-          parties,
-          reporting: {
-            lots: reportingLots,
-            payments: reportingPayments,
-            partyEdits: reportingPartyEdits,
-          },
-        });
-      }
-
       // When scopeOnly=workspace, skip the 3 expensive reporting (scope=all) queries.
       // The client already has reporting data cached and will refresh it in the background.
       if (isWorkspaceScopedOnly) {
@@ -335,46 +261,27 @@ router.get("/", async (req, res) => {
         });
       }
 
-      const [
-        parties,
-        ghausiaLots,
-        payments,
-        partyEdits,
-        reportingLots,
-        reportingPayments,
-        reportingPartyEdits,
-      ] = await Promise.all([
-        Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
-        fetchGhausiaLots(
-          req,
-          { scopeAll: false, partyScopeAll: false },
-          ownerNameMap,
-        ),
-        fetchPayments(req, { scopeAll: false, partyScopeAll: false }),
-        fetchPartyEdits(
-          req,
-          { scopeAll: false, partyScopeAll: false },
-          receiptSelect,
-        ),
-        fetchGhausiaLots(
-          req,
-          { scopeAll: true, partyScopeAll: false },
-          ownerNameMap,
-        ),
-        fetchPayments(req, { scopeAll: true, partyScopeAll: false }),
-        fetchPartyEdits(
-          req,
-          { scopeAll: true, partyScopeAll: false },
-          receiptSelect,
-        ),
-      ]);
+      // Single superset payload (both ?minimal=1 and full calls): client derives active workspace
+      // slices in memory, avoiding duplicate single-workspace + all-workspace MongoDB queries.
+      const [parties, reportingLots, reportingPayments, reportingPartyEdits] =
+        await Promise.all([
+          Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
+          fetchGhausiaLots(
+            req,
+            { scopeAll: true, partyScopeAll: false },
+            ownerNameMap,
+          ),
+          fetchPayments(req, { scopeAll: true, partyScopeAll: false }),
+          fetchPartyEdits(
+            req,
+            { scopeAll: true, partyScopeAll: false },
+            receiptSelect,
+          ),
+        ]);
 
       return res.json({
         businessOwners: businessOwners.map(mapOwner),
         parties,
-        ghausiaLots,
-        payments,
-        partyEdits,
         reporting: {
           lots: reportingLots,
           payments: reportingPayments,
@@ -400,11 +307,13 @@ router.get("/", async (req, res) => {
             .lean()
         : Promise.resolve([]);
 
-      const [workspaceLotIds, crossLotIds, tenantOwners, rawParties] =
+      const [crossLotIds, tenantOwners, rawParties] =
         await Promise.all([
-          partyAllowedLotIds(req, false),
           partyAllowedLotIds(req, true),
-          BusinessOwner.find({ userId: getDataOwnerId(req.user) }).lean(),
+          BusinessOwner.find({
+            userId: getDataOwnerId(req.user),
+            deletedAt: null,
+          }).lean(),
           partyDocPromise,
         ]);
 
@@ -417,95 +326,39 @@ router.get("/", async (req, res) => {
         ]),
       );
 
-      if (minimal) {
-        const [partyCrossLots, partyCrossPayments, partyCrossPartyEdits] =
-          await Promise.all([
-            fetchGhausiaLots(
-              req,
-              { scopeAll: false, partyScopeAll: true },
-              ownerNameMap,
-            ),
-            fetchPayments(req, { scopeAll: false, partyScopeAll: true }),
-            fetchPartyEdits(
-              req,
-              { scopeAll: false, partyScopeAll: true },
-              receiptSelect,
-              crossLotIds,
-            ),
-          ]);
-
-        const safeCrossLots = partyCrossLots.map(stripPrivateLotFieldsForParty);
-        const safeCrossPayments = partyCrossPayments.map(
-          stripPrivatePaymentFieldsForParty,
-        );
-        const safeCrossEdits = partyCrossPartyEdits.map(
-          stripPrivatePartyEditFieldsForParty,
-        );
-        return res.json({
-          parties,
-          businessOwners: partyBusinessOwnersFromLots(
-            [safeCrossLots],
+      const [partyCrossLots, partyCrossPayments, partyCrossPartyEdits] =
+        await Promise.all([
+          fetchGhausiaLots(
+            req,
+            { scopeAll: false, partyScopeAll: true },
             ownerNameMap,
           ),
-          partyCross: {
-            lots: safeCrossLots,
-            payments: safeCrossPayments,
-            partyEdits: safeCrossEdits,
-          },
-        });
-      }
+          fetchPayments(req, { scopeAll: false, partyScopeAll: true }),
+          fetchPartyEdits(
+            req,
+            { scopeAll: false, partyScopeAll: true },
+            receiptSelect,
+            crossLotIds,
+          ),
+        ]);
 
-      const [
-        ghausiaLots,
-        payments,
-        partyEdits,
-        partyCrossLots,
-        partyCrossPayments,
-        partyCrossPartyEdits,
-      ] = await Promise.all([
-        fetchGhausiaLots(
-          req,
-          { scopeAll: false, partyScopeAll: false },
-          ownerNameMap,
-        ),
-        fetchPayments(req, { scopeAll: false, partyScopeAll: false }),
-        fetchPartyEdits(
-          req,
-          { scopeAll: false, partyScopeAll: false },
-          receiptSelect,
-          workspaceLotIds,
-        ),
-        fetchGhausiaLots(
-          req,
-          { scopeAll: false, partyScopeAll: true },
-          ownerNameMap,
-        ),
-        fetchPayments(req, { scopeAll: false, partyScopeAll: true }),
-        fetchPartyEdits(
-          req,
-          { scopeAll: false, partyScopeAll: true },
-          receiptSelect,
-          crossLotIds,
-        ),
-      ]);
-
-      const safeWorkspaceLots = ghausiaLots.map(stripPrivateLotFieldsForParty);
       const safeCrossLots = partyCrossLots.map(stripPrivateLotFieldsForParty);
+      const safeCrossPayments = partyCrossPayments.map(
+        stripPrivatePaymentFieldsForParty,
+      );
+      const safeCrossEdits = partyCrossPartyEdits.map(
+        stripPrivatePartyEditFieldsForParty,
+      );
       return res.json({
         parties,
         businessOwners: partyBusinessOwnersFromLots(
-          [safeCrossLots, safeWorkspaceLots],
+          [safeCrossLots],
           ownerNameMap,
         ),
-        ghausiaLots: safeWorkspaceLots,
-        payments: payments.map(stripPrivatePaymentFieldsForParty),
-        partyEdits: partyEdits.map(stripPrivatePartyEditFieldsForParty),
         partyCross: {
           lots: safeCrossLots,
-          payments: partyCrossPayments.map(stripPrivatePaymentFieldsForParty),
-          partyEdits: partyCrossPartyEdits.map(
-            stripPrivatePartyEditFieldsForParty,
-          ),
+          payments: safeCrossPayments,
+          partyEdits: safeCrossEdits,
         },
       });
     }

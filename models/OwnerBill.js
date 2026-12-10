@@ -12,6 +12,8 @@ const billLotItemSchema = new mongoose.Schema(
     amount: { type: Number, default: 0 },
     preBillRate: { type: Number, default: null },
     preBillAmount: { type: Number, default: null },
+    preBillStatus: { type: String, default: null },
+    preBillChildStatus: { type: String, default: null },
     note: { type: String, default: "" },
   },
   { _id: false },

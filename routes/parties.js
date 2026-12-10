@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const Party = require("../models/Party");
+const BusinessOwner = require("../models/BusinessOwner");
 const GhausiaLot = require("../models/GhausiaLot");
 const Payment = require("../models/Payment");
 const PartyEdit = require("../models/PartyEdit");
@@ -245,12 +246,40 @@ router.post("/:id/restore", async (req, res) => {
     const User = require("../models/User");
     const { invalidateAuthUserCache } = require("../middleware/auth");
 
-    const usersToEnable = await User.find({ role: "party", ownerId: userId, partyId: String(party._id), status: "disabled", disabledReason: "party_deleted" }).select("_id").lean();
+    const usersToEnable = await User.find({
+      role: "party",
+      ownerId: userId,
+      partyId: String(party._id),
+      status: "disabled",
+      disabledReason: "party_deleted",
+    })
+      .select("_id")
+      .lean();
 
-    await User.updateMany(
-      { _id: { $in: usersToEnable.map(u => u._id) } },
-      { $set: { status: "approved", disabledAt: null, disabledReason: "" } }
-    ).catch(err => console.error("Error enabling users on restore:", err));
+    const workspaceIsActive =
+      !party.businessOwnerId ||
+      Boolean(
+        await BusinessOwner.exists({
+          _id: party.businessOwnerId,
+          userId,
+          status: "active",
+          deletedAt: null,
+        }),
+      );
+
+    if (usersToEnable.length > 0) {
+      if (workspaceIsActive) {
+        await User.updateMany(
+          { _id: { $in: usersToEnable.map((u) => u._id) } },
+          { $set: { status: "approved", disabledAt: null, disabledReason: "" } },
+        ).catch((err) => console.error("Error enabling users on restore:", err));
+      } else {
+        await User.updateMany(
+          { _id: { $in: usersToEnable.map((u) => u._id) } },
+          { $set: { disabledReason: "workspace_deleted" } },
+        ).catch((err) => console.error("Error updating user disable reason on restore:", err));
+      }
+    }
 
     for (const u of usersToEnable) {
       invalidateAuthUserCache(u._id);

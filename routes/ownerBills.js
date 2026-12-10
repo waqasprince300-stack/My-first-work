@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const mongoose = require("mongoose");
 const OwnerBill = require("../models/OwnerBill");
+const BusinessOwner = require("../models/BusinessOwner");
 const Payment = require("../models/Payment");
 const GhausiaLot = require("../models/GhausiaLot");
 const PartyLedger = require("../models/PartyLedger");
@@ -62,6 +63,10 @@ const sanitizeBillPayload = (body = {}) => {
       amount,
       ...(l?.preBillRate != null ? { preBillRate: toSafeNum(l.preBillRate) } : {}),
       ...(l?.preBillAmount != null ? { preBillAmount: toSafeNum(l.preBillAmount) } : {}),
+      ...(l?.preBillStatus ? { preBillStatus: String(l.preBillStatus).trim().toLowerCase() } : {}),
+      ...(l?.preBillChildStatus
+        ? { preBillChildStatus: String(l.preBillChildStatus).trim().toLowerCase() }
+        : {}),
       note: String(l?.note || ""),
     };
   });
@@ -153,10 +158,15 @@ const buildSingleLotFilter = (item, userId, bizId) => {
   };
 };
 
+const normalizeLotStatus = (val) =>
+  String(val || "")
+    .trim()
+    .toLowerCase();
+
 /**
  * Mark lots included in a finalized OwnerBill as `completed` (including combined Rs 0
  * dupatta child lots linked via `linkedLotId` so they don't remain stuck in Billable).
- * Returns resolved `_id`s and updates `item.isRework` / `preBillRate` / `preBillAmount`.
+ * Returns resolved `_id`s and updates `item.isRework` / `preBillRate` / `preBillAmount` / `preBillStatus`.
  */
 async function markIncludedLotsForBill(bill, userId, bizId, now) {
   let modifiedLotsCount = 0;
@@ -168,18 +178,25 @@ async function markIncludedLotsForBill(bill, userId, bizId, now) {
     if (!lotQuery) continue;
 
     const targetLots = await GhausiaLot.find(lotQuery).select(
-      "_id rate billAmount receivedBackDate completionApprovedAt suitComponent linkedLotId isRework ownerBillId",
+      "_id status rate billAmount receivedBackDate completionApprovedAt suitComponent linkedLotId isRework ownerBillId",
     );
     for (const tLot of targetLots) {
       protectedObjectIds.push(tLot._id);
       if (item.preBillRate == null && String(tLot.ownerBillId || "") !== String(bill._id)) {
         item.preBillRate = Number(tLot.rate ?? 0);
         item.preBillAmount = Number(tLot.billAmount ?? 0);
+        item.preBillStatus = normalizeLotStatus(tLot.status) || "received back";
         item.isRework = Boolean(tLot.isRework);
         billLotsMutated = true;
-      } else if (Boolean(item.isRework) !== Boolean(tLot.isRework)) {
-        item.isRework = Boolean(tLot.isRework);
-        billLotsMutated = true;
+      } else {
+        if (item.preBillStatus == null && String(tLot.ownerBillId || "") !== String(bill._id)) {
+          item.preBillStatus = normalizeLotStatus(tLot.status) || "received back";
+          billLotsMutated = true;
+        }
+        if (Boolean(item.isRework) !== Boolean(tLot.isRework)) {
+          item.isRework = Boolean(tLot.isRework);
+          billLotsMutated = true;
+        }
       }
 
       const itemRate = Number(item.rate || 0);
@@ -215,17 +232,29 @@ async function markIncludedLotsForBill(bill, userId, bizId, now) {
         },
       );
 
-      // Complete combined Rs 0 dupatta child alongside parent Kameez lot
+      // Complete combined dupatta child alongside parent Kameez lot ONLY if billing is combined (not separate)
+      // and the dupatta isn't still active at a party.
       if (tLot.suitComponent !== "dupatta" && tLot.linkedLotId) {
         const child = await GhausiaLot.findOne({
           _id: tLot.linkedLotId,
           userId,
           suitComponent: "dupatta",
-        }).select("_id ownerBillingChoice billAmount receivedBackDate completionApprovedAt");
-        if (
+        }).select(
+          "_id status partyId ownerBillId ownerBillingChoice billAmount receivedBackDate completionApprovedAt",
+        );
+        const childStatus = normalizeLotStatus(child?.status);
+        const isCombinedChild =
           child &&
-          (child.ownerBillingChoice === "combined" || Number(child.billAmount || 0) === 0)
-        ) {
+          (child.ownerBillingChoice === "combined" ||
+            (child.ownerBillingChoice !== "separate" && Number(child.billAmount || 0) === 0));
+        const childEligibleToComplete =
+          ["received back", "completed"].includes(childStatus) ||
+          (childStatus === "pending" && !String(child?.partyId || "").trim());
+        if (isCombinedChild && childEligibleToComplete) {
+          if (item.preBillChildStatus == null && String(child.ownerBillId || "") !== String(bill._id)) {
+            item.preBillChildStatus = childStatus || "received back";
+            billLotsMutated = true;
+          }
           protectedObjectIds.push(child._id);
           const childPatch = {
             status: "completed",
@@ -259,45 +288,68 @@ async function markIncludedLotsForBill(bill, userId, bizId, now) {
   return { modifiedLotsCount, protectedObjectIds };
 }
 
-/** Restore pre-bill rate/billAmount on lots removed from or unlinked by deleting an OwnerBill. */
+/** Restore pre-bill rate/billAmount/status on lots removed from or unlinked by deleting an OwnerBill. */
 async function restoreRevertedLotsFromBill(queryFilter, bill, userId) {
   const prevByLotId = new Map();
+  const prevChildStatusByMainId = new Map();
   for (const item of bill?.lots || []) {
-    if (item?.lotId && item.preBillAmount != null) {
-      prevByLotId.set(String(item.lotId), {
-        rate: Number(item.preBillRate ?? 0),
-        billAmount: Number(item.preBillAmount ?? 0),
-      });
+    if (item?.lotId) {
+      if (item.preBillAmount != null || item.preBillStatus) {
+        prevByLotId.set(String(item.lotId), {
+          rate: item.preBillRate != null ? Number(item.preBillRate) : null,
+          billAmount: item.preBillAmount != null ? Number(item.preBillAmount) : null,
+          status: item.preBillStatus ? normalizeLotStatus(item.preBillStatus) : null,
+        });
+      }
+      if (item.preBillChildStatus) {
+        prevChildStatusByMainId.set(
+          String(item.lotId),
+          normalizeLotStatus(item.preBillChildStatus),
+        );
+      }
     }
   }
 
-  const affectedLots = await GhausiaLot.find(queryFilter).select("_id").lean();
+  const affectedLots = await GhausiaLot.find(queryFilter)
+    .select("_id suitComponent linkedLotId")
+    .lean();
   for (const l of affectedLots) {
     const prev = prevByLotId.get(String(l._id));
-    await GhausiaLot.updateOne(
-      { _id: l._id },
-      {
-        $set: {
-          status: "received back",
-          ownerBillId: null,
-          billedInBillNo: null,
-          billedInBookNo: null,
-          ...(prev
-            ? {
-                rate: prev.rate,
-                billAmount: prev.billAmount,
-                totalAmount: prev.billAmount,
-              }
-            : {}),
-        },
-      },
+    const childPrevStatus =
+      l.suitComponent === "dupatta" && l.linkedLotId
+        ? prevChildStatusByMainId.get(String(l.linkedLotId))
+        : null;
+    const restoredStatus = prev?.status || childPrevStatus || "received back";
+    const clearedOnRevert = ["pending", "dispatched", "in progress", "rejected"].includes(
+      restoredStatus,
     );
+    const lotSet = {
+      status: restoredStatus,
+      ownerBillId: null,
+      billedInBillNo: null,
+      billedInBookNo: null,
+      ...(prev?.rate != null ? { rate: prev.rate } : {}),
+      ...(prev?.billAmount != null
+        ? { billAmount: prev.billAmount, totalAmount: prev.billAmount }
+        : {}),
+      ...(clearedOnRevert
+        ? {
+            completionApprovedAt: null,
+            receivedBackDate: null,
+            pendingReviewSubmittedAt: null,
+            ...(restoredStatus === "pending" ? { dispatchedAt: null, dispatchDate: null } : {}),
+          }
+        : {}),
+    };
+
+    await GhausiaLot.updateOne({ _id: l._id }, { $set: lotSet });
     await PartyLedger.updateMany(
       { userId, lotId: String(l._id) },
       {
         $set: {
-          status: "received back",
-          ...(prev ? { billAmount: prev.billAmount } : {}),
+          status: restoredStatus,
+          ...(prev?.billAmount != null ? { billAmount: prev.billAmount } : {}),
+          ...(clearedOnRevert ? { completeDate: null } : {}),
         },
       },
     );
@@ -321,6 +373,192 @@ function sendBillSaveError(res, error, fallbackMessage) {
 }
 
 /** Clean up finalized bill ledger/lot links when deleting a bill or reverting it to draft. */
+async function upsertBillTallyPayment({ userId, bizId, bill, prevBill = null }) {
+  const tallyNote = `Bill Book ${bill.bookNo} - Bill #${bill.billNo} Finalized (Baqaya: Rs ${Number(bill.grandTotalBaqaya || 0).toLocaleString()})`;
+  const matchOr = [{ ownerBillId: bill._id }];
+  if (prevBill) {
+    matchOr.push({
+      linkedLot: `Bill #${prevBill.billNo}`,
+      $or: [
+        { billedInBookNo: prevBill.bookNo },
+        { billedInBookNo: null },
+      ],
+    });
+  }
+  const existingTally = await Payment.findOneAndUpdate(
+    {
+      userId,
+      businessOwnerId: bizId,
+      type: "Tally",
+      $or: matchOr,
+    },
+    {
+      $set: {
+        amount: Number(bill.grandTotalBaqaya || 0),
+        party: "Owner",
+        date: bill.date,
+        ownerBillId: bill._id,
+        billedInBillNo: bill.billNo,
+        billedInBookNo: bill.bookNo,
+        linkedLot: `Bill #${bill.billNo}`,
+        note: tallyNote,
+      },
+    },
+    { new: true, runValidators: true },
+  );
+  if (!existingTally) {
+    await Payment.create({
+      userId,
+      businessOwnerId: bizId,
+      type: "Tally",
+      amount: Number(bill.grandTotalBaqaya || 0),
+      party: "Owner",
+      date: bill.date,
+      ownerBillId: bill._id,
+      billedInBillNo: bill.billNo,
+      billedInBookNo: bill.bookNo,
+      linkedLot: `Bill #${bill.billNo}`,
+      note: tallyNote,
+    });
+  }
+}
+
+/**
+ * Sync (or attach unlinked direct-complete) per-lot `Paid -> Owner` settlement row
+ * for a lot included in a finalized OwnerBill.
+ */
+async function syncPerLotPaidSettlementPayment({ userId, bizId, bill, item, itemLotNo, itemAmt }) {
+  const nextNote = item.note
+    ? `Lot ${itemLotNo} billed to owner (Bill #${bill.billNo}) — ${item.note}`
+    : `Lot ${itemLotNo} billed to owner (Bill #${bill.billNo}, Book ${bill.bookNo}) — Design: ${item.designNo || "—"}, Qty: ${item.quantity || 0}`;
+
+  let existingLotPayment = await Payment.findOne({
+    userId,
+    businessOwnerId: bizId,
+    type: "Paid",
+    party: "Owner",
+    linkedLot: itemLotNo,
+    ownerBillId: bill._id,
+  });
+
+  if (!existingLotPayment) {
+    // Reuse an unlinked full settlement created earlier by direct Complete so Payments never duplicates rows
+    existingLotPayment = await Payment.findOne({
+      userId,
+      businessOwnerId: bizId,
+      type: "Paid",
+      party: "Owner",
+      linkedLot: itemLotNo,
+      ownerBillId: null,
+      amount: itemAmt,
+      $or: [{ billedInBillNo: null }, { billedInBillNo: "" }, { billedInBillNo: "none" }],
+      note: /^(Lot completed|Defective lot settled|Rework lot)/i,
+    }).sort({ createdAt: -1 });
+  }
+
+  if (!existingLotPayment) {
+    await Payment.create({
+      userId,
+      businessOwnerId: bizId,
+      type: "Paid",
+      party: "Owner",
+      amount: itemAmt,
+      date: toIsoDateString(bill.date) || toIsoDateString(new Date()),
+      linkedLot: itemLotNo,
+      ownerBillId: bill._id,
+      billedInBillNo: bill.billNo,
+      billedInBookNo: bill.bookNo,
+      note: nextNote,
+    });
+  } else {
+    existingLotPayment.amount = itemAmt;
+    existingLotPayment.date = toIsoDateString(bill.date) || existingLotPayment.date;
+    existingLotPayment.ownerBillId = bill._id;
+    existingLotPayment.billedInBillNo = bill.billNo;
+    existingLotPayment.billedInBookNo = bill.bookNo;
+    existingLotPayment.note = nextNote;
+    await existingLotPayment.save();
+  }
+}
+
+/**
+ * Propagate Sabqa Baqaya chain updates to subsequent finalized bills in the same workspace
+ * when an earlier bill is edited, inserted, or deleted. Stops if a bill manually broke the chain.
+ */
+async function cascadeChainedSubsequentBills({
+  userId,
+  bizId,
+  startAfterBookNo,
+  startAfterBillNo,
+  oldChainTailGrand,
+  newChainTailGrand,
+}) {
+  if (!bizId) return [];
+  const laterBills = await OwnerBill.find({
+    userId,
+    businessOwnerId: bizId,
+    status: { $ne: "draft" },
+    $or: [
+      { bookNo: { $gt: Number(startAfterBookNo || 1) } },
+      {
+        bookNo: Number(startAfterBookNo || 1),
+        billNo: { $gt: Number(startAfterBillNo || 0) },
+      },
+    ],
+  }).sort({ bookNo: 1, billNo: 1, createdAt: 1 });
+
+  let expectedOldSabqa = toSafeNum(oldChainTailGrand);
+  let nextNewSabqa = toSafeNum(newChainTailGrand);
+  const updatedBillNos = [];
+
+  for (const lb of laterBills) {
+    const curSabqa = toSafeNum(lb.sabqaBaqaya);
+    if (Math.abs(curSabqa - expectedOldSabqa) > 1) {
+      break;
+    }
+    const prevGrand = toSafeNum(lb.grandTotalBaqaya);
+    if (curSabqa === nextNewSabqa) {
+      expectedOldSabqa = prevGrand;
+      nextNewSabqa = prevGrand;
+      continue;
+    }
+
+    const nextGross =
+      toSafeNum(lb.currentBillTotal) +
+      toSafeNum(lb.unpaidPreviousBillsTotal) +
+      nextNewSabqa;
+    const nextSub = nextGross - toSafeNum(lb.totalPaymentsReceived);
+    const nextGrand = nextSub - toSafeNum(lb.totalDeductions);
+
+    await OwnerBill.updateOne(
+      { _id: lb._id },
+      {
+        $set: {
+          sabqaBaqaya: nextNewSabqa,
+          grossTotal: nextGross,
+          subTotalAfterPayments: nextSub,
+          grandTotalBaqaya: nextGrand,
+        },
+      },
+    );
+
+    const updatedObj = {
+      ...lb.toObject(),
+      sabqaBaqaya: nextNewSabqa,
+      grossTotal: nextGross,
+      subTotalAfterPayments: nextSub,
+      grandTotalBaqaya: nextGrand,
+    };
+    await upsertBillTallyPayment({ userId, bizId, bill: updatedObj });
+
+    updatedBillNos.push(lb.billNo);
+    expectedOldSabqa = prevGrand;
+    nextNewSabqa = nextGrand;
+  }
+
+  return updatedBillNos;
+}
+
 async function rollbackFinalizedBillLinks(req, bill, matchBillRef, userId) {
   const refBillNo = matchBillRef.billNo;
   const refBookNo = matchBillRef.bookNo;
@@ -458,20 +696,46 @@ router.get("/", async (req, res) => {
       billedPaymentIds: [],
     };
 
-    if (bills.length > 0) {
-      const highest = bills[0];
-      const curBook = Number(highest.bookNo || 1);
-      const curBillNo = Number(highest.billNo || 1);
-      if (curBillNo >= 100) {
-        nextDefaults.nextBookNo = curBook + 1;
-        nextDefaults.nextBillNo = 1;
+    const finalizedBills = bills.filter((b) => b.status !== "draft");
+    const occupiedSerials = new Set(
+      bills.map((b) => `${Number(b.bookNo || 1)}:${Number(b.billNo || 1)}`),
+    );
+
+    if (finalizedBills.length > 0) {
+      const highest = finalizedBills[0];
+      let nextBook = Number(highest.bookNo || 1);
+      let nextBill = Number(highest.billNo || 1);
+      if (nextBill >= 100) {
+        nextBook += 1;
+        nextBill = 1;
       } else {
-        nextDefaults.nextBookNo = curBook;
-        nextDefaults.nextBillNo = curBillNo + 1;
+        nextBill += 1;
       }
+      while (occupiedSerials.has(`${nextBook}:${nextBill}`)) {
+        if (nextBill >= 100) {
+          nextBook += 1;
+          nextBill = 1;
+        } else {
+          nextBill += 1;
+        }
+      }
+      nextDefaults.nextBookNo = nextBook;
+      nextDefaults.nextBillNo = nextBill;
+    } else if (occupiedSerials.size > 0) {
+      let nextBook = 1;
+      let nextBill = 1;
+      while (occupiedSerials.has(`${nextBook}:${nextBill}`)) {
+        if (nextBill >= 100) {
+          nextBook += 1;
+          nextBill = 1;
+        } else {
+          nextBill += 1;
+        }
+      }
+      nextDefaults.nextBookNo = nextBook;
+      nextDefaults.nextBillNo = nextBill;
     }
 
-    const finalizedBills = bills.filter((b) => b.status !== "draft");
     if (finalizedBills.length > 0) {
       const latest = finalizedBills[0];
       nextDefaults.lastSabqaBaqaya = Number(latest.grandTotalBaqaya || 0);
@@ -539,11 +803,31 @@ router.post("/mark-legacy-settled", async (req, res) => {
       return res.status(400).json({ message: "No valid paymentIds provided" });
     }
 
+    const ownerPartyFilters = [
+      { party: { $regex: /^owner$/i } },
+      { party: "" },
+      { party: null },
+    ];
+    if (bizId && isValidObjectId(String(bizId))) {
+      const bizDoc = await BusinessOwner.findOne({ _id: bizId, userId })
+        .select("name")
+        .lean();
+      if (bizDoc?.name) {
+        const escapedName = String(bizDoc.name)
+          .trim()
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (escapedName) {
+          ownerPartyFilters.push({ party: new RegExp(`^${escapedName}$`, "i") });
+        }
+      }
+    }
+
     const scopeQuery = {
       _id: { $in: validIds },
       userId,
       type: "Received",
       ...(bizId ? { businessOwnerId: bizId } : {}),
+      $or: ownerPartyFilters,
     };
 
     const result = await Payment.updateMany(scopeQuery, {
@@ -724,32 +1008,14 @@ router.post("/", async (req, res) => {
         const itemLotNo = formatLotLinkedKey(item);
         if (!itemLotNo) continue;
 
-        const existingLotPayment = await Payment.findOne({
+        await syncPerLotPaidSettlementPayment({
           userId,
-          businessOwnerId: bizId,
-          type: "Paid",
-          party: "Owner",
-          linkedLot: itemLotNo,
-          ownerBillId: saved._id,
+          bizId,
+          bill: saved,
+          item,
+          itemLotNo,
+          itemAmt,
         });
-
-        if (!existingLotPayment) {
-          await Payment.create({
-            userId,
-            businessOwnerId: bizId,
-            type: "Paid",
-            party: "Owner",
-            amount: itemAmt,
-            date: toIsoDateString(saved.date) || toIsoDateString(new Date()),
-            linkedLot: itemLotNo,
-            ownerBillId: saved._id,
-            billedInBillNo: saved.billNo,
-            billedInBookNo: saved.bookNo,
-            note: item.note
-              ? `Lot ${itemLotNo} billed to owner (Bill #${saved.billNo}) — ${item.note}`
-              : `Lot ${itemLotNo} billed to owner (Bill #${saved.billNo}, Book ${saved.bookNo}) — Design: ${item.designNo || "—"}, Qty: ${item.quantity || 0}`,
-          });
-        }
       }
     } catch (lotPayErr) {
       console.warn(
@@ -760,25 +1026,39 @@ router.post("/", async (req, res) => {
 
     // 4. Create Tally marker payment
     try {
-      const tallyNote = `Bill Book ${saved.bookNo} - Bill #${saved.billNo} Finalized (Baqaya: Rs ${Number(saved.grandTotalBaqaya || 0).toLocaleString()})`;
-      await Payment.create({
-        userId,
-        businessOwnerId: bizId,
-        type: "Tally",
-        amount: Number(saved.grandTotalBaqaya || 0),
-        party: "Owner",
-        date: saved.date,
-        ownerBillId: saved._id,
-        billedInBillNo: saved.billNo,
-        billedInBookNo: saved.bookNo,
-        note: tallyNote,
-        linkedLot: `Bill #${saved.billNo}`,
-      });
+      await upsertBillTallyPayment({ userId, bizId, bill: saved });
     } catch (tallyErr) {
       console.warn(
         "Could not create tally payment for bill:",
         tallyErr.message
       );
+    }
+
+    // 5. Cascade if this bill was backfilled ahead of newer finalized bills
+    let cascadedBillNos = [];
+    try {
+      const prevPred = await OwnerBill.findOne({
+        userId,
+        businessOwnerId: bizId,
+        status: { $ne: "draft" },
+        $or: [
+          { bookNo: { $lt: saved.bookNo } },
+          { bookNo: saved.bookNo, billNo: { $lt: saved.billNo } },
+        ],
+      })
+        .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
+        .select("grandTotalBaqaya")
+        .lean();
+      cascadedBillNos = await cascadeChainedSubsequentBills({
+        userId,
+        bizId,
+        startAfterBookNo: saved.bookNo,
+        startAfterBillNo: saved.billNo,
+        oldChainTailGrand: prevPred ? prevPred.grandTotalBaqaya : saved.sabqaBaqaya,
+        newChainTailGrand: saved.grandTotalBaqaya,
+      });
+    } catch (cascadeErr) {
+      console.warn("Could not cascade subsequent bills after create:", cascadeErr.message);
     }
 
     emitOrgChange(req, "payment", {
@@ -794,7 +1074,9 @@ router.post("/", async (req, res) => {
     const finalBill = billPaymentsUpdated
       ? await OwnerBill.findById(saved._id)
       : saved;
-    res.status(201).json(normalize(finalBill || saved));
+    const out = normalize(finalBill || saved);
+    if (cascadedBillNos.length > 0) out.cascadedBillNos = cascadedBillNos;
+    res.status(201).json(out);
   } catch (error) {
     return sendBillSaveError(res, error, "Error creating owner bill");
   }
@@ -842,6 +1124,12 @@ router.patch("/:id", async (req, res) => {
             if (clean.preBillAmount == null && prevItem.preBillAmount != null) {
               clean.preBillAmount = prevItem.preBillAmount;
             }
+            if (clean.preBillStatus == null && prevItem.preBillStatus != null) {
+              clean.preBillStatus = prevItem.preBillStatus;
+            }
+            if (clean.preBillChildStatus == null && prevItem.preBillChildStatus != null) {
+              clean.preBillChildStatus = prevItem.preBillChildStatus;
+            }
             if (clean.isRework === undefined && prevItem.isRework !== undefined) {
               clean.isRework = prevItem.isRework;
             }
@@ -887,15 +1175,42 @@ router.patch("/:id", async (req, res) => {
     }
 
     if (bill.status === "draft") {
+      let draftCascadedNos = [];
       if (prevBill.status !== "draft") {
         await rollbackFinalizedBillLinks(req, bill, prevBill, userId);
+        try {
+          const prevPred = await OwnerBill.findOne({
+            userId,
+            businessOwnerId: bill.businessOwnerId,
+            status: { $ne: "draft" },
+            $or: [
+              { bookNo: { $lt: prevBill.bookNo } },
+              { bookNo: prevBill.bookNo, billNo: { $lt: prevBill.billNo } },
+            ],
+          })
+            .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
+            .select("grandTotalBaqaya")
+            .lean();
+          draftCascadedNos = await cascadeChainedSubsequentBills({
+            userId,
+            bizId: bill.businessOwnerId,
+            startAfterBookNo: prevBill.bookNo,
+            startAfterBillNo: prevBill.billNo,
+            oldChainTailGrand: prevBill.grandTotalBaqaya,
+            newChainTailGrand: prevPred ? prevPred.grandTotalBaqaya : prevBill.sabqaBaqaya,
+          });
+        } catch (cascadeErr) {
+          console.warn("Could not cascade after draft revert:", cascadeErr.message);
+        }
       }
       emitOrgChange(req, "owner_bill", {
         billId: String(bill._id),
         action: "owner_bill_updated",
         adminOnly: true,
       });
-      return res.json(normalize(bill));
+      const outDraft = normalize(bill);
+      if (draftCascadedNos.length > 0) outDraft.cascadedBillNos = draftCascadedNos;
+      return res.json(outDraft);
     }
 
     // 1. Sync Lots (mark active + combined children first so protectedObjectIds protects active children, then revert removed ones)
@@ -937,42 +1252,14 @@ router.patch("/:id", async (req, res) => {
         if (!itemLotNo) continue;
         activePaidLotKeys.push(itemLotNo);
 
-        const existingLotPayment = await Payment.findOne({
+        await syncPerLotPaidSettlementPayment({
           userId,
-          businessOwnerId: bill.businessOwnerId,
-          type: "Paid",
-          party: "Owner",
-          linkedLot: itemLotNo,
-          ownerBillId: bill._id,
+          bizId: bill.businessOwnerId,
+          bill,
+          item,
+          itemLotNo,
+          itemAmt,
         });
-
-        const nextNote = item.note
-          ? `Lot ${itemLotNo} billed to owner (Bill #${bill.billNo}) — ${item.note}`
-          : `Lot ${itemLotNo} billed to owner (Bill #${bill.billNo}, Book ${bill.bookNo}) — Design: ${item.designNo || "—"}, Qty: ${item.quantity || 0}`;
-
-        if (!existingLotPayment) {
-          await Payment.create({
-            userId,
-            businessOwnerId: bill.businessOwnerId,
-            type: "Paid",
-            party: "Owner",
-            amount: itemAmt,
-            date: toIsoDateString(bill.date) || toIsoDateString(new Date()),
-            linkedLot: itemLotNo,
-            ownerBillId: bill._id,
-            billedInBillNo: bill.billNo,
-            billedInBookNo: bill.bookNo,
-            note: nextNote,
-          });
-        } else {
-          existingLotPayment.amount = itemAmt;
-          existingLotPayment.date =
-            toIsoDateString(bill.date) || existingLotPayment.date;
-          existingLotPayment.billedInBillNo = bill.billNo;
-          existingLotPayment.billedInBookNo = bill.bookNo;
-          existingLotPayment.note = nextNote;
-          await existingLotPayment.save();
-        }
       }
 
       // Remove Paid rows for lots that were removed from this bill
@@ -1115,54 +1402,45 @@ router.patch("/:id", async (req, res) => {
 
     // 3. Update or upsert corresponding Tally marker
     try {
-      const tallyNote = `Bill Book ${bill.bookNo} - Bill #${bill.billNo} Finalized (Baqaya: Rs ${Number(bill.grandTotalBaqaya || 0).toLocaleString()})`;
-      const existingTally = await Payment.findOneAndUpdate(
-        {
-          userId,
-          businessOwnerId: bill.businessOwnerId,
-          type: "Tally",
-          $or: [
-            { ownerBillId: bill._id },
-            {
-              linkedLot: `Bill #${prevBill.billNo}`,
-              $or: [
-                { billedInBookNo: prevBill.bookNo },
-                { billedInBookNo: null },
-              ],
-            },
-          ],
-        },
-        {
-          $set: {
-            amount: Number(bill.grandTotalBaqaya || 0),
-            party: "Owner",
-            date: bill.date,
-            ownerBillId: bill._id,
-            billedInBillNo: bill.billNo,
-            billedInBookNo: bill.bookNo,
-            linkedLot: `Bill #${bill.billNo}`,
-            note: tallyNote,
-          },
-        },
-        { new: true, runValidators: true }
-      );
-      if (!existingTally) {
-        await Payment.create({
-          userId,
-          businessOwnerId: bill.businessOwnerId,
-          type: "Tally",
-          amount: Number(bill.grandTotalBaqaya || 0),
-          party: "Owner",
-          date: bill.date,
-          ownerBillId: bill._id,
-          billedInBillNo: bill.billNo,
-          billedInBookNo: bill.bookNo,
-          linkedLot: `Bill #${bill.billNo}`,
-          note: tallyNote,
-        });
-      }
+      await upsertBillTallyPayment({
+        userId,
+        bizId: bill.businessOwnerId,
+        bill,
+        prevBill,
+      });
     } catch (tallyErr) {
       console.warn("Could not update tally on bill patch:", tallyErr.message);
+    }
+
+    // 4. Cascade Sabqa Baqaya & Tally updates to subsequent chained finalized bills
+    let cascadedBillNos = [];
+    try {
+      let oldTail = prevBill.grandTotalBaqaya;
+      if (prevBill.status === "draft") {
+        const pred = await OwnerBill.findOne({
+          userId,
+          businessOwnerId: bill.businessOwnerId,
+          status: { $ne: "draft" },
+          $or: [
+            { bookNo: { $lt: bill.bookNo } },
+            { bookNo: bill.bookNo, billNo: { $lt: bill.billNo } },
+          ],
+        })
+          .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
+          .select("grandTotalBaqaya")
+          .lean();
+        oldTail = pred ? pred.grandTotalBaqaya : bill.sabqaBaqaya;
+      }
+      cascadedBillNos = await cascadeChainedSubsequentBills({
+        userId,
+        bizId: bill.businessOwnerId,
+        startAfterBookNo: bill.bookNo,
+        startAfterBillNo: bill.billNo,
+        oldChainTailGrand: oldTail,
+        newChainTailGrand: bill.grandTotalBaqaya,
+      });
+    } catch (cascadeErr) {
+      console.warn("Could not cascade subsequent bills after patch:", cascadeErr.message);
     }
 
     emitOrgChange(req, "payment", {
@@ -1178,7 +1456,9 @@ router.patch("/:id", async (req, res) => {
     const finalBill = billPaymentsUpdated
       ? await OwnerBill.findById(bill._id)
       : bill;
-    res.json(normalize(finalBill || bill));
+    const out = normalize(finalBill || bill);
+    if (cascadedBillNos.length > 0) out.cascadedBillNos = cascadedBillNos;
+    res.json(out);
   } catch (error) {
     return sendBillSaveError(res, error, "Error updating bill");
   }
@@ -1205,8 +1485,33 @@ router.delete("/:id", async (req, res) => {
       return res.status(404).json({ message: "Bill not found" });
     }
 
+    let cascadedBillNos = [];
     if (bill.status !== "draft") {
       await rollbackFinalizedBillLinks(req, bill, bill, userId);
+      try {
+        const pred = await OwnerBill.findOne({
+          userId,
+          businessOwnerId: bill.businessOwnerId,
+          status: { $ne: "draft" },
+          $or: [
+            { bookNo: { $lt: bill.bookNo } },
+            { bookNo: bill.bookNo, billNo: { $lt: bill.billNo } },
+          ],
+        })
+          .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
+          .select("grandTotalBaqaya")
+          .lean();
+        cascadedBillNos = await cascadeChainedSubsequentBills({
+          userId,
+          bizId: bill.businessOwnerId,
+          startAfterBookNo: bill.bookNo,
+          startAfterBillNo: bill.billNo,
+          oldChainTailGrand: bill.grandTotalBaqaya,
+          newChainTailGrand: pred ? pred.grandTotalBaqaya : bill.sabqaBaqaya,
+        });
+      } catch (cascadeErr) {
+        console.warn("Could not cascade subsequent bills after delete:", cascadeErr.message);
+      }
     }
 
     emitOrgChange(req, "owner_bill", {
@@ -1214,7 +1519,7 @@ router.delete("/:id", async (req, res) => {
       action: "owner_bill_deleted",
       adminOnly: true,
     });
-    res.json({ message: "Bill deleted successfully" });
+    res.json({ message: "Bill deleted successfully", cascadedBillNos });
   } catch (error) {
     res
       .status(500)

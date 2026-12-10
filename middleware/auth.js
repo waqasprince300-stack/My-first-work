@@ -75,10 +75,14 @@ const authenticate = async (req, res, next) => {
 const requireApproved = async (req, res, next) => {
   try {
     if (req.user?.status !== "approved") {
-      return res.status(403).json({ message: "Account is not approved yet" });
+      return res.status(403).json({
+        code: "ACCOUNT_NOT_APPROVED",
+        message: "Account is not approved yet",
+      });
     }
     if (req.user.role === "party" && !(await isOwnerAdminApproved(req.user))) {
       return res.status(403).json({
+        code: "ORG_ADMIN_INACTIVE",
         message: "Your organization administrator account is disabled or no longer active",
       });
     }

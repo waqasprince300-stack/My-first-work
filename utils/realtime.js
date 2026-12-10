@@ -12,7 +12,6 @@ const setRealtimeIo = (io) => {
 const emitNotificationRefresh = (targetUserId, extra = {}) => {
   try {
     if (!realtimeIo || !targetUserId) return;
-    clearCache("bootstrap");
     realtimeIo.to(userRoom(String(targetUserId))).emit("data:changed", {
       type: "notification",
       targetUserId: String(targetUserId),
@@ -56,7 +55,9 @@ const emitOrgChange = (req, type, extra = {}) => {
     if (!io || !req.user) return;
     const ownerId = getDataOwnerId(req.user);
     const senderUserId = req.user._id ? String(req.user._id) : "";
-    clearCache("bootstrap");
+    if (type !== "notification") {
+      clearCache("bootstrap");
+    }
 
     const {
       adminOnly = false,

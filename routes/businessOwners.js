@@ -226,13 +226,53 @@ router.post("/:id/restore", async (req, res) => {
     const User = require("../models/User");
     const { invalidateAuthUserCache } = require("../middleware/auth");
 
-    // Re-enable ONLY users who were disabled BECAUSE of the workspace deletion.
-    const usersToEnable = await User.find({ role: "party", ownerId: uid, businessOwnerId: String(owner._id), status: "disabled", disabledReason: "workspace_deleted" }).select("_id").lean();
+    // Re-enable ONLY users who were disabled BECAUSE of the workspace deletion and whose party is active.
+    const usersToEnable = await User.find({
+      role: "party",
+      ownerId: uid,
+      businessOwnerId: String(owner._id),
+      status: "disabled",
+      disabledReason: "workspace_deleted",
+    })
+      .select("_id partyId")
+      .lean();
 
-    await User.updateMany(
-      { _id: { $in: usersToEnable.map(u => u._id) } },
-      { $set: { status: "approved", disabledAt: null, disabledReason: "" } }
-    ).catch(err => console.error("Error enabling users on restore:", err));
+    if (usersToEnable.length > 0) {
+      const partyObjIds = usersToEnable
+        .map((u) => String(u.partyId || "").trim())
+        .filter((pid) => mongoose.Types.ObjectId.isValid(pid));
+      const trashedParties = partyObjIds.length
+        ? await Party.find({
+            _id: { $in: partyObjIds },
+            userId: uid,
+            deletedAt: { $ne: null },
+          })
+            .select("_id")
+            .lean()
+        : [];
+      const trashedPartySet = new Set(trashedParties.map((p) => String(p._id)));
+      const eligibleIds = [];
+      const blockedIds = [];
+      for (const u of usersToEnable) {
+        if (u.partyId && trashedPartySet.has(String(u.partyId).trim())) {
+          blockedIds.push(u._id);
+        } else {
+          eligibleIds.push(u._id);
+        }
+      }
+      if (eligibleIds.length > 0) {
+        await User.updateMany(
+          { _id: { $in: eligibleIds } },
+          { $set: { status: "approved", disabledAt: null, disabledReason: "" } },
+        ).catch((err) => console.error("Error enabling users on restore:", err));
+      }
+      if (blockedIds.length > 0) {
+        await User.updateMany(
+          { _id: { $in: blockedIds } },
+          { $set: { disabledReason: "party_deleted" } },
+        ).catch((err) => console.error("Error keeping trashed-party users disabled:", err));
+      }
+    }
 
     for (const u of usersToEnable) {
       invalidateAuthUserCache(u._id);
@@ -421,7 +461,24 @@ router.delete("/:id/permanent", async (req, res) => {
       }
     }
 
-    const userFilter = { role: "party", ownerId: uid, businessOwnerId: String(bid) };
+    const deletablePartyIdStrings = deletablePartyIds.map((p) => String(p));
+    const sharedPartyIdStrings = sharedParties.map((p) => String(p._id));
+
+    const userFilter = {
+      role: "party",
+      ownerId: uid,
+      $or: [
+        ...(deletablePartyIdStrings.length > 0
+          ? [{ partyId: { $in: deletablePartyIdStrings } }]
+          : []),
+        {
+          businessOwnerId: String(bid),
+          ...(sharedPartyIdStrings.length > 0
+            ? { partyId: { $nin: sharedPartyIdStrings } }
+            : {}),
+        },
+      ],
+    };
     const usersToDisable = await User.find(userFilter).select("_id").lean();
 
     await User.updateMany(
@@ -438,11 +495,28 @@ router.delete("/:id/permanent", async (req, res) => {
       },
     );
 
+    let sharedPartyUsers = [];
+    if (sharedPartyIdStrings.length > 0) {
+      const sharedUserFilter = {
+        role: "party",
+        ownerId: uid,
+        businessOwnerId: String(bid),
+        partyId: { $in: sharedPartyIdStrings },
+      };
+      sharedPartyUsers = await User.find(sharedUserFilter).select("_id").lean();
+      if (sharedPartyUsers.length > 0) {
+        await User.updateMany(sharedUserFilter, { $set: { businessOwnerId: "" } });
+      }
+    }
+
     const { invalidateAuthUserCache } = require("../middleware/auth");
     for (const u of usersToDisable) {
       invalidateAuthUserCache(u._id);
       emitOrgChange(req, "users", { targetUserId: String(u._id) });
       disconnectUserSockets(req.io, u._id);
+    }
+    for (const u of sharedPartyUsers) {
+      invalidateAuthUserCache(u._id);
     }
 
     await BusinessOwner.findByIdAndDelete(bid);

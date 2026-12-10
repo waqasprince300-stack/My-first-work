@@ -42,8 +42,8 @@ async function attachOrganizationStats(rows) {
   const adminObjectIds = rows.map((r) => toObjectId(r._id));
 
   const [workspaceMap, partyMap, lotMap, partyUserRows] = await Promise.all([
-    countByField(BusinessOwner, "userId", adminObjectIds),
-    countByField(Party, "userId", adminObjectIds),
+    countByField(BusinessOwner, "userId", adminObjectIds, { deletedAt: null }),
+    countByField(Party, "userId", adminObjectIds, { deletedAt: null }),
     countByField(GhausiaLot, "userId", adminObjectIds),
     User.aggregate([
       {
@@ -176,6 +176,12 @@ router.patch("/admins/:id/approve", async (req, res) => {
     user.approvedBy = req.user._id;
     user.approvedAt = new Date();
     await activateOrgAdmin(user, req.user._id);
+    const orgPartyUsers = await User.find({ role: "party", ownerId: user._id })
+      .select("_id")
+      .lean();
+    for (const pu of orgPartyUsers) {
+      invalidateAuthUserCache(pu._id);
+    }
     const [enriched] = await attachOrganizationStats([user.toJSON()]);
     res.json(enriched || user.toJSON());
   } catch (error) {
@@ -253,6 +259,12 @@ router.patch("/admins/:id/enable", async (req, res) => {
         .json({ message: "Only disabled administrators can be re-enabled" });
     }
     await activateOrgAdmin(user, req.user._id);
+    const orgPartyUsers = await User.find({ role: "party", ownerId: user._id })
+      .select("_id")
+      .lean();
+    for (const pu of orgPartyUsers) {
+      invalidateAuthUserCache(pu._id);
+    }
     const [enriched] = await attachOrganizationStats([user.toJSON()]);
     res.json(enriched || user.toJSON());
   } catch (error) {
@@ -305,6 +317,80 @@ router.delete("/admins/:id", async (req, res) => {
   }
 });
 
+/** Attach canEnable + enableBlockedReason to party-user rows based on org admin, party, and workspace status. */
+async function attachPartyUsersEnableEligibility(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const partyObjIds = [];
+  const rowBizObjIds = [];
+  for (const r of rows) {
+    const pid = String(r.partyId || "").trim();
+    if (mongoose.Types.ObjectId.isValid(pid)) partyObjIds.push(pid);
+    const bid = String(r.businessOwnerId || "").trim();
+    if (mongoose.Types.ObjectId.isValid(bid)) rowBizObjIds.push(bid);
+  }
+  const activeParties = partyObjIds.length
+    ? await Party.find({ _id: { $in: partyObjIds }, deletedAt: null })
+        .select("_id userId businessOwnerId")
+        .lean()
+    : [];
+  const partyById = new Map(activeParties.map((p) => [String(p._id), p]));
+
+  const allBizIds = new Set(rowBizObjIds);
+  for (const p of activeParties) {
+    if (p.businessOwnerId) allBizIds.add(String(p.businessOwnerId));
+  }
+  const activeOwners = allBizIds.size
+    ? await BusinessOwner.find({
+        _id: { $in: [...allBizIds] },
+        status: "active",
+        deletedAt: null,
+      })
+        .select("_id userId")
+        .lean()
+    : [];
+  const activeBizSet = new Set(activeOwners.map((b) => String(b._id)));
+
+  return rows.map((row) => {
+    const ownerObj = row.ownerId && typeof row.ownerId === "object" ? row.ownerId : null;
+    const ownerIdStr = String(ownerObj?._id || row.ownerId || "").trim();
+    const ownerApproved = Boolean(ownerIdStr && (!ownerObj || ownerObj.status === "approved"));
+    const cleanPartyId = String(row.partyId || "").trim();
+    const cleanPartyName = String(row.partyName || "").trim();
+    const partyDoc = mongoose.Types.ObjectId.isValid(cleanPartyId)
+      ? partyById.get(cleanPartyId)
+      : null;
+    const partyActive = Boolean(
+      cleanPartyId &&
+        cleanPartyName !== "Unknown (deleted)" &&
+        partyDoc &&
+        (!ownerIdStr || String(partyDoc.userId) === ownerIdStr),
+    );
+    const effectiveBizId = String(
+      partyDoc?.businessOwnerId || row.businessOwnerId || "",
+    ).trim();
+    const bizActive =
+      !effectiveBizId ||
+      (mongoose.Types.ObjectId.isValid(effectiveBizId) && activeBizSet.has(effectiveBizId));
+
+    let enableBlockedReason = "";
+    if (!ownerIdStr) {
+      enableBlockedReason = "No assigned organization administrator";
+    } else if (!ownerApproved) {
+      enableBlockedReason = "Organization administrator account is disabled or not approved";
+    } else if (!partyActive) {
+      enableBlockedReason = "Assigned party has been deleted or is in trash";
+    } else if (!bizActive) {
+      enableBlockedReason = "Assigned workspace is deleted or in trash";
+    }
+
+    return {
+      ...row,
+      canEnable: !enableBlockedReason,
+      enableBlockedReason,
+    };
+  });
+}
+
 /** List all party login accounts across organizations for super-admin oversight. */
 router.get("/party-users", async (req, res) => {
   try {
@@ -316,24 +402,26 @@ router.get("/party-users", async (req, res) => {
         User.find(filter)
           .sort(sort)
           .select(SAFE_USER_PROJECTION)
-          .populate("ownerId", "name email")
-          .populate("pendingForAdminId", "name email")
+          .populate("ownerId", "name email status")
+          .populate("pendingForAdminId", "name email status")
           .populate("approvedBy", "name email")
           .skip(pagination.skip)
           .limit(pagination.limit)
           .lean(),
         User.countDocuments(filter),
       ]);
-      return paginatedJson(res, rows, total, pagination.page, pagination.limit);
+      const enriched = await attachPartyUsersEnableEligibility(rows);
+      return paginatedJson(res, enriched, total, pagination.page, pagination.limit);
     }
     const rows = await User.find(filter)
       .sort(sort)
       .select(SAFE_USER_PROJECTION)
-      .populate("ownerId", "name email")
-      .populate("pendingForAdminId", "name email")
+      .populate("ownerId", "name email status")
+      .populate("pendingForAdminId", "name email status")
       .populate("approvedBy", "name email")
       .lean();
-    return res.json(rows);
+    const enriched = await attachPartyUsersEnableEligibility(rows);
+    return res.json(enriched);
   } catch (error) {
     res.status(500).json({
       message: "Error loading party users",
@@ -352,10 +440,13 @@ router.patch("/party-users/:id/disable", async (req, res) => {
         .json({ message: "Party user account is already disabled" });
     }
     await applyUserDisable(user, req.body?.reason);
-    await user.populate("ownerId pendingForAdminId approvedBy", "name email");
+    await user.populate("ownerId", "name email status");
+    await user.populate("pendingForAdminId", "name email status");
+    await user.populate("approvedBy", "name email");
     emitOrgChange(req, "users", { targetUserId: String(user._id) });
     disconnectUserSockets(req.io, user._id);
-    res.json(user.toJSON());
+    const [enriched] = await attachPartyUsersEnableEligibility([user.toJSON()]);
+    res.json(enriched || user.toJSON());
   } catch (error) {
     res
       .status(500)
@@ -378,24 +469,55 @@ router.patch("/party-users/:id/enable", async (req, res) => {
           "Cannot enable a party user without an assigned organization admin",
       });
     }
+    const ownerAdmin = await User.findById(user.ownerId)
+      .select("_id role status")
+      .lean();
+    if (!ownerAdmin || ownerAdmin.role !== "admin" || ownerAdmin.status !== "approved") {
+      return res.status(400).json({
+        message:
+          "Cannot enable a party user while their organization administrator account is disabled or inactive",
+      });
+    }
     const cleanPartyId = String(user.partyId || "").trim();
     const cleanPartyName = String(user.partyName || "").trim();
-    if (!cleanPartyId || cleanPartyName === "Unknown (deleted)") {
+    if (
+      !cleanPartyId ||
+      cleanPartyName === "Unknown (deleted)" ||
+      !mongoose.Types.ObjectId.isValid(cleanPartyId)
+    ) {
       return res.status(400).json({
         message:
           "Cannot enable a party user whose assigned party has been deleted",
       });
     }
-    if (mongoose.Types.ObjectId.isValid(cleanPartyId)) {
-      const partyExists = await Party.exists({
-        _id: cleanPartyId,
+    const partyDoc = await Party.findOne({
+      _id: cleanPartyId,
+      userId: user.ownerId,
+      deletedAt: null,
+    })
+      .select("_id businessOwnerId")
+      .lean();
+    if (!partyDoc) {
+      return res.status(400).json({
+        message:
+          "Cannot enable a party user whose assigned party is deleted or in trash",
+      });
+    }
+    const rawUserBiz = String(user.businessOwnerId || "").trim();
+    const bizId =
+      partyDoc.businessOwnerId ||
+      (mongoose.Types.ObjectId.isValid(rawUserBiz) ? rawUserBiz : null);
+    if (bizId) {
+      const bizExists = await BusinessOwner.exists({
+        _id: bizId,
         userId: user.ownerId,
+        status: "active",
         deletedAt: null,
       });
-      if (!partyExists) {
+      if (!bizExists) {
         return res.status(400).json({
           message:
-            "Cannot enable a party user whose assigned party is deleted or in trash",
+            "Cannot enable a party user while their assigned workspace is deleted or in trash",
         });
       }
     }
@@ -407,9 +529,12 @@ router.patch("/party-users/:id/enable", async (req, res) => {
     await user.save({ validateBeforeSave: false });
     invalidateAuthUserCache(user._id);
     clearCache("bootstrap");
-    await user.populate("ownerId pendingForAdminId approvedBy", "name email");
+    await user.populate("ownerId", "name email status");
+    await user.populate("pendingForAdminId", "name email status");
+    await user.populate("approvedBy", "name email");
     emitOrgChange(req, "users", { targetUserId: String(user._id) });
-    res.json(user.toJSON());
+    const [enriched] = await attachPartyUsersEnableEligibility([user.toJSON()]);
+    res.json(enriched || user.toJSON());
   } catch (error) {
     res
       .status(500)

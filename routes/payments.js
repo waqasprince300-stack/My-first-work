@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const router = express.Router();
 const Payment = require("../models/Payment");
 const Party = require("../models/Party");
+const OwnerBill = require("../models/OwnerBill");
 const {
   getBusinessOwnerFilter,
   getDataOwnerId,
@@ -51,15 +52,82 @@ const withReceiptFlag = (data) => {
 
 const withPartyId = async (payload, userId) => {
   const data = { ...payload };
-  if (
-    !data.partyId &&
-    data.party &&
-    String(data.party).trim().toLowerCase() !== "owner"
-  ) {
-    const party = await Party.findOne({ userId, name: data.party });
-    if (party) data.partyId = String(party._id);
+  if (Object.prototype.hasOwnProperty.call(data, "party")) {
+    const cleanParty = String(data.party || "").trim();
+    if (!cleanParty || cleanParty.toLowerCase() === "owner") {
+      data.partyId = "";
+      return data;
+    }
+    if (!data.partyId) {
+      const party = await Party.findOne({
+        userId,
+        name: cleanParty,
+        deletedAt: null,
+      })
+        .select("_id")
+        .lean();
+      data.partyId = party ? String(party._id) : "";
+    }
   }
   return data;
+};
+
+/** Resolve active finalized OwnerBill blocking destructive edits/deletes on this payment, if any. */
+const findBlockingOwnerBillForPayment = async (paymentDoc, userId) => {
+  if (!paymentDoc) return null;
+  if (paymentDoc.ownerBillId && mongoose.Types.ObjectId.isValid(String(paymentDoc.ownerBillId))) {
+    const byId = await OwnerBill.findOne({
+      _id: paymentDoc.ownerBillId,
+      userId,
+      status: { $ne: "draft" },
+    })
+      .select("_id bookNo billNo")
+      .lean();
+    if (byId) return byId;
+  }
+
+  const byRef = await OwnerBill.findOne({
+    userId,
+    status: { $ne: "draft" },
+    "paymentsReceived.paymentId": String(paymentDoc._id),
+  })
+    .select("_id bookNo billNo")
+    .lean();
+  if (byRef) return byRef;
+
+  const billNoNum = Number(paymentDoc.billedInBillNo);
+  if (
+    Number.isFinite(billNoNum) &&
+    billNoNum > 0 &&
+    paymentDoc.businessOwnerId
+  ) {
+    const byBillNo = await OwnerBill.findOne({
+      userId,
+      businessOwnerId: paymentDoc.businessOwnerId,
+      billNo: billNoNum,
+      ...(paymentDoc.billedInBookNo ? { bookNo: paymentDoc.billedInBookNo } : {}),
+      status: { $ne: "draft" },
+    })
+      .select("_id bookNo billNo")
+      .lean();
+    if (byBillNo) return byBillNo;
+  }
+
+  return null;
+};
+
+const paymentBillLockMessage = (paymentDoc, bill, verb = "delete") => {
+  const billLabel = `Owner Bill #${bill.billNo} (Book ${bill.bookNo || 1})`;
+  if (paymentDoc.isBillManualCash) {
+    return `Cannot ${verb}: this cash payment belongs to ${billLabel}. Edit or delete it inside that bill instead.`;
+  }
+  const isOwnerPaid =
+    paymentDoc.type === "Paid" &&
+    String(paymentDoc.party || "").trim().toLowerCase() === "owner";
+  if (isOwnerPaid) {
+    return `Cannot ${verb}: this lot bill entry belongs to ${billLabel}. Edit or delete that bill instead.`;
+  }
+  return `Cannot ${verb}: this payment is settled in ${billLabel}. Unselect it from that bill first.`;
 };
 
 // Get all payments
@@ -273,6 +341,27 @@ router.patch("/:id", async (req, res) => {
       userId,
       ...(req.businessOwnerId ? { businessOwnerId: req.businessOwnerId } : {}),
     };
+    const existingPayment = await Payment.findOne(filter)
+      .select("partyId party amount type date note linkedLot businessOwnerId ownerBillId billedInBillNo billedInBookNo isBillManualCash")
+      .lean();
+    if (!existingPayment) {
+      return res.status(404).json({ message: "Payment not found" });
+    }
+    const blockingBill = await findBlockingOwnerBillForPayment(existingPayment, userId);
+    if (blockingBill) {
+      const touchesFinancialField =
+        (data.amount !== undefined && Number(data.amount) !== Number(existingPayment.amount)) ||
+        (data.type !== undefined && String(data.type) !== String(existingPayment.type)) ||
+        (data.party !== undefined && String(data.party || "").trim() !== String(existingPayment.party || "").trim()) ||
+        (data.date !== undefined && String(data.date || "").slice(0, 10) !== String(existingPayment.date || "").slice(0, 10)) ||
+        (data.linkedLot !== undefined && String(data.linkedLot || "").trim() !== String(existingPayment.linkedLot || "").trim());
+      if (touchesFinancialField) {
+        return res.status(409).json({
+          code: "PAYMENT_LINKED_TO_BILL",
+          message: paymentBillLockMessage(existingPayment, blockingBill, "modify"),
+        });
+      }
+    }
     const payment = await Payment.findOneAndUpdate(
       filter,
       data,
@@ -289,6 +378,7 @@ router.patch("/:id", async (req, res) => {
       paymentId: String(payment._id),
       action: "payment_updated",
       linkPath: "/payments",
+      previousPartyId: String(existingPayment.partyId || ""),
       ...(isPartyPayment ? { partyId: String(paymentObj.partyId) } : { adminOnly: true }),
     });
     void notifyPaymentUpdated({ payment: paymentObj, ownerId: userId });
@@ -314,6 +404,19 @@ router.delete("/:id", async (req, res) => {
       userId: getDataOwnerId(req.user),
       ...(req.businessOwnerId ? { businessOwnerId: req.businessOwnerId } : {}),
     };
+    const existing = await Payment.findOne(filter)
+      .select("_id type party ownerBillId billedInBillNo billedInBookNo businessOwnerId isBillManualCash")
+      .lean();
+    if (!existing) {
+      return res.status(404).json({ message: "Payment not found" });
+    }
+    const blockingBill = await findBlockingOwnerBillForPayment(existing, getDataOwnerId(req.user));
+    if (blockingBill) {
+      return res.status(409).json({
+        code: "PAYMENT_LINKED_TO_BILL",
+        message: paymentBillLockMessage(existing, blockingBill, "delete"),
+      });
+    }
     const payment = await Payment.findOneAndDelete(filter);
     if (!payment) {
       return res.status(404).json({ message: "Payment not found" });

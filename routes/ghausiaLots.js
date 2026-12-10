@@ -208,14 +208,12 @@ const applyDupattaDetails = async (
       target.partyName = await resolvePartyName(target.partyId, dupattaDetails.partyName, userId);
     } else {
       target.partyName = "Unknown";
-      if (isCreation) {
-        target.status = "pending";
-        target.dispatchDate = null;
-        target.dispatchedAt = null;
-        target.pendingReviewSubmittedAt = null;
-        target.completionApprovedAt = null;
-        target.receivedBackDate = null;
-      }
+      target.status = "pending";
+      target.dispatchDate = null;
+      target.dispatchedAt = null;
+      target.pendingReviewSubmittedAt = null;
+      target.completionApprovedAt = null;
+      target.receivedBackDate = null;
     }
   }
   const dupRate = toFiniteNonNeg(dupattaDetails.rate);
@@ -486,8 +484,11 @@ const clearPartyOwnedEditFields = async ({
         notes: "",
         partyVoiceNote: "",
         partyVoiceNoteDuration: 0,
+        hasPartyVoiceNote: false,
         receipt: null,
+        hasReceipt: false,
         lotImages: [],
+        lotImagesCount: 0,
         partyBillAmount: null,
         completeDate: null,
         overrideStatus: "",
@@ -499,6 +500,68 @@ const clearPartyOwnedEditFields = async ({
       },
     },
   );
+};
+
+const findBlockingOwnerBillForLot = async (lotDoc, userId) => {
+  if (!lotDoc) return null;
+  if (lotDoc.ownerBillId && mongoose.Types.ObjectId.isValid(String(lotDoc.ownerBillId))) {
+    const byId = await OwnerBill.findOne({
+      _id: lotDoc.ownerBillId,
+      userId,
+      status: { $ne: "draft" },
+    })
+      .select("_id bookNo billNo")
+      .lean();
+    if (byId) return byId;
+  }
+  return OwnerBill.findOne({
+    userId,
+    status: { $ne: "draft" },
+    "lots.lotId": String(lotDoc._id),
+  })
+    .select("_id bookNo billNo")
+    .lean();
+};
+
+/**
+ * When a 3-piece Combined (Rs 0) dupatta finishes after its linked Main lot was already completed/billed,
+ * auto-complete it into the Main lot's bill so Rs 0 never remains stuck in Billable.
+ */
+const resolveCombinedDupattaAutoCompletion = async (
+  lotDoc,
+  targetStatus,
+  nextBillAmount,
+  nextBillingChoice,
+  userId,
+) => {
+  if (normalizeStatus(targetStatus) !== "received back") return null;
+  if (!lotDoc || lotDoc.suitComponent !== "dupatta" || !lotDoc.linkedLotId) return null;
+  const effectiveChoice = nextBillingChoice || lotDoc.ownerBillingChoice;
+  const effectiveBill = Number(nextBillAmount ?? lotDoc.billAmount ?? 0);
+  const isCombined =
+    effectiveChoice === "combined" ||
+    (effectiveChoice !== "separate" && effectiveBill === 0);
+  if (!isCombined || effectiveBill > 0) return null;
+
+  const mainLot = await GhausiaLot.findOne({
+    _id: lotDoc.linkedLotId,
+    userId,
+  })
+    .select("status ownerBillId billedInBillNo billedInBookNo")
+    .lean();
+  if (!mainLot || normalizeStatus(mainLot.status) !== "completed") {
+    return null;
+  }
+  return {
+    status: "completed",
+    ...(mainLot.ownerBillId
+      ? {
+          ownerBillId: mainLot.ownerBillId,
+          billedInBillNo: mainLot.billedInBillNo ?? null,
+          billedInBookNo: mainLot.billedInBookNo ?? null,
+        }
+      : {}),
+  };
 };
 
 const syncPartyLedgerForLot = async (lot, userId, businessOwnerId) => {
@@ -719,6 +782,19 @@ router.post("/:id/approve-completion", async (req, res) => {
       lotUpdates.totalAmount = adjusted;
     }
 
+    if (!skipBillable) {
+      const combinedInherit = await resolveCombinedDupattaAutoCompletion(
+        lot,
+        lotUpdates.status,
+        lotUpdates.billAmount,
+        lot.ownerBillingChoice,
+        userId,
+      );
+      if (combinedInherit) {
+        Object.assign(lotUpdates, combinedInherit);
+      }
+    }
+
     // Atomic concurrency guard: only transition if still awaiting approval
     const approvedLot = await GhausiaLot.findOneAndUpdate(
       { _id: req.params.id, userId, status: lot.status },
@@ -750,6 +826,10 @@ router.post("/:id/approve-completion", async (req, res) => {
         $setOnInsert: {
           lotId: lotIdStr,
           userId,
+          hasReceipt: false,
+          hasPartyVoiceNote: false,
+          hasAdminVoiceNote: false,
+          lotImagesCount: 0,
         },
         $unset: { pendingRevision: "" },
       },
@@ -866,6 +946,10 @@ router.post("/:id/reject-completion", async (req, res) => {
         $setOnInsert: {
           lotId: lotIdStr,
           userId,
+          hasReceipt: false,
+          hasPartyVoiceNote: false,
+          hasAdminVoiceNote: false,
+          lotImagesCount: 0,
         },
         $unset: { pendingRevision: "" },
       },
@@ -1165,6 +1249,8 @@ router.patch("/:id", async (req, res) => {
     }
 
     const payload = await normalizeLotUpdatePayload(body, userId);
+    const allowRevisionAmountUpdate = Boolean(body.allowRevisionAmountUpdate);
+    delete payload.allowRevisionAmountUpdate;
     delete payload.completionApprovedAt;
     delete payload.dispatchedAt;
     delete payload.pendingReviewSubmittedAt;
@@ -1248,6 +1334,13 @@ router.patch("/:id", async (req, res) => {
         payload.completionApprovedAt = null;
         payload.dispatchDate = null;
         payload.receivedBackDate = null;
+      } else if (
+        ["dispatched", "in progress", "rejected"].includes(next) &&
+        ["received back", "completed", "pending approval"].includes(cur)
+      ) {
+        payload.pendingReviewSubmittedAt = null;
+        payload.completionApprovedAt = null;
+        payload.receivedBackDate = null;
       }
 
       if (next === "pending approval" && cur !== "pending approval") {
@@ -1255,11 +1348,29 @@ router.patch("/:id", async (req, res) => {
         if (!payload.receivedBackDate) {
           payload.receivedBackDate = existing.receivedBackDate || new Date();
         }
-      } else if (next === "received back" && cur !== "received back") {
-        payload.completionApprovedAt = new Date();
-        if (!payload.receivedBackDate) {
-          payload.receivedBackDate =
-            existing.receivedBackDate || existing.pendingReviewSubmittedAt || new Date();
+      } else if (next === "received back") {
+        if (cur !== "received back") {
+          payload.completionApprovedAt = new Date();
+          if (!payload.receivedBackDate) {
+            payload.receivedBackDate =
+              existing.receivedBackDate || existing.pendingReviewSubmittedAt || new Date();
+          }
+        }
+        const combinedInherit = await resolveCombinedDupattaAutoCompletion(
+          existing,
+          "received back",
+          payload.billAmount,
+          payload.ownerBillingChoice,
+          userId,
+        );
+        if (combinedInherit) {
+          if (!payload.completionApprovedAt && !existing.completionApprovedAt) {
+            payload.completionApprovedAt = new Date();
+          }
+          if (!payload.receivedBackDate && !existing.receivedBackDate) {
+            payload.receivedBackDate = existing.pendingReviewSubmittedAt || new Date();
+          }
+          Object.assign(payload, combinedInherit);
         }
       } else if (
         next === "completed" &&
@@ -1582,6 +1693,7 @@ router.patch("/:id", async (req, res) => {
     if (dupattaToDelete && String(dupattaToDelete) !== String(existing._id)) {
       const dupBill = await OwnerBill.findOne({
         userId,
+        status: { $ne: "draft" },
         "lots.lotId": String(dupattaToDelete),
       })
         .select("bookNo billNo")
@@ -1590,6 +1702,86 @@ router.patch("/:id", async (req, res) => {
         return res.status(409).json({
           message: `Linked dupatta is already billed in Owner Bill #${dupBill.billNo} (Book ${dupBill.bookNo}). Remove it from that bill before changing suit type.`,
         });
+      }
+    }
+
+    if (!isParty(req.user)) {
+      const blockingBill = await findBlockingOwnerBillForLot(existing, userId);
+      if (blockingBill) {
+        const billLabel = `Owner Bill #${blockingBill.billNo} (Book ${blockingBill.bookNo || 1})`;
+        if (
+          payload.status !== undefined &&
+          normalizeStatus(payload.status) !== normalizeStatus(existing.status)
+        ) {
+          return res.status(409).json({
+            code: "LOT_LOCKED_IN_OWNER_BILL",
+            message: `Cannot change status: lot belongs to ${billLabel}. Remove it from that bill first.`,
+          });
+        }
+        if (
+          !allowRevisionAmountUpdate &&
+          ((payload.billAmount !== undefined &&
+            Number(payload.billAmount) !== Number(existing.billAmount || 0)) ||
+            (payload.totalAmount !== undefined &&
+              Number(payload.totalAmount) !==
+                Number(existing.totalAmount ?? existing.billAmount ?? 0)))
+        ) {
+          return res.status(409).json({
+            code: "LOT_LOCKED_IN_OWNER_BILL",
+            message: `Cannot change Owner Bill amount: lot is finalized in ${billLabel}. Edit that bill instead.`,
+          });
+        }
+        if (
+          payload.ownerBillingChoice !== undefined &&
+          String(payload.ownerBillingChoice) !==
+            String(existing.ownerBillingChoice || "separate")
+        ) {
+          return res.status(409).json({
+            code: "LOT_LOCKED_IN_OWNER_BILL",
+            message: `Cannot change billing preference: lot is finalized in ${billLabel}. Edit that bill instead.`,
+          });
+        }
+      }
+
+      if (
+        pendingLinkedUpdate &&
+        existing.linkedLotId &&
+        (pendingLinkedUpdate.billAmount !== undefined ||
+          pendingLinkedUpdate.ownerBillingChoice !== undefined)
+      ) {
+        const linkedDoc = await GhausiaLot.findOne({
+          _id: existing.linkedLotId,
+          userId,
+        })
+          .select("_id billAmount ownerBillingChoice ownerBillId")
+          .lean();
+        const linkedBill = linkedDoc
+          ? await findBlockingOwnerBillForLot(linkedDoc, userId)
+          : null;
+        if (linkedBill) {
+          const billLabel = `Owner Bill #${linkedBill.billNo} (Book ${linkedBill.bookNo || 1})`;
+          if (
+            !allowRevisionAmountUpdate &&
+            pendingLinkedUpdate.billAmount !== undefined &&
+            Number(pendingLinkedUpdate.billAmount) !==
+              Number(linkedDoc.billAmount || 0)
+          ) {
+            return res.status(409).json({
+              code: "LOT_LOCKED_IN_OWNER_BILL",
+              message: `Cannot change linked dupatta bill amount: it is finalized in ${billLabel}. Edit that bill instead.`,
+            });
+          }
+          if (
+            pendingLinkedUpdate.ownerBillingChoice !== undefined &&
+            String(pendingLinkedUpdate.ownerBillingChoice) !==
+              String(linkedDoc.ownerBillingChoice || "separate")
+          ) {
+            return res.status(409).json({
+              code: "LOT_LOCKED_IN_OWNER_BILL",
+              message: `Cannot change linked dupatta billing preference: it is finalized in ${billLabel}. Edit that bill instead.`,
+            });
+          }
+        }
       }
     }
 
@@ -1660,6 +1852,11 @@ router.patch("/:id", async (req, res) => {
         { new: true },
       );
       if (updatedLinkedLot) {
+        await syncPartyLedgerForLot(
+          updatedLinkedLot.toObject({ virtuals: true }),
+          userId,
+          effectiveBizOwnerId,
+        );
         emitOrgChange(req, "lot", { lotId: String(updatedLinkedLot._id) });
       }
     }
