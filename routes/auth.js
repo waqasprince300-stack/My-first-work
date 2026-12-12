@@ -5,7 +5,7 @@ const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const Otp = require("../models/Otp");
 const authenticate = require("../middleware/auth");
-const { invalidateAuthUserCache, isOwnerAdminApproved } = authenticate;
+const { invalidateAuthUserCache, isOwnerAdminApproved, requireApproved } = authenticate;
 const {
   getMailConfigError,
   sendPasswordResetEmail,
@@ -642,7 +642,7 @@ router.get("/me", authenticate, async (req, res) => {
   res.json({ user: req.user });
 });
 
-router.patch("/bill-header", authenticate, async (req, res) => {
+router.patch("/bill-header", authenticate, requireApproved, async (req, res) => {
   try {
     if (!["admin", "super_admin"].includes(req.user?.role)) {
       return res.status(403).json({ message: "Only admins can update bill header settings" });
@@ -827,7 +827,7 @@ router.post("/password-reset/verify", otpLimiter, async (req, res) => {
  * Upgrade a Personal Khata account to a business administrator or party account.
  * The user id never changes, so the Personal Khata ledger stays linked.
  */
-router.post("/account/upgrade", authenticate, otpLimiter, async (req, res) => {
+router.post("/account/upgrade", authenticate, requireApproved, otpLimiter, async (req, res) => {
   try {
     const user = await User.findById(req.user._id).select(
       "+password +knownDevices",

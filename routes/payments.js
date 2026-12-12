@@ -50,8 +50,19 @@ const withReceiptFlag = (data) => {
   return data;
 };
 
-const withPartyId = async (payload, userId) => {
+const withPartyId = async (payload, userId, businessOwnerId = null) => {
   const data = { ...payload };
+  if (Object.prototype.hasOwnProperty.call(data, "partyId")) {
+    const rawPid = String(data.partyId || "").trim();
+    if (!rawPid || !mongoose.Types.ObjectId.isValid(rawPid)) {
+      data.partyId = "";
+    } else {
+      const owned = await Party.findOne({ _id: rawPid, userId, deletedAt: null })
+        .select("_id")
+        .lean();
+      data.partyId = owned ? String(owned._id) : "";
+    }
+  }
   if (Object.prototype.hasOwnProperty.call(data, "party")) {
     const cleanParty = String(data.party || "").trim();
     if (!cleanParty || cleanParty.toLowerCase() === "owner") {
@@ -59,13 +70,26 @@ const withPartyId = async (payload, userId) => {
       return data;
     }
     if (!data.partyId) {
-      const party = await Party.findOne({
-        userId,
-        name: cleanParty,
-        deletedAt: null,
-      })
-        .select("_id")
-        .lean();
+      let party = null;
+      if (businessOwnerId) {
+        party = await Party.findOne({
+          userId,
+          businessOwnerId,
+          name: cleanParty,
+          deletedAt: null,
+        })
+          .select("_id")
+          .lean();
+      }
+      if (!party) {
+        party = await Party.findOne({
+          userId,
+          name: cleanParty,
+          deletedAt: null,
+        })
+          .select("_id")
+          .lean();
+      }
       data.partyId = party ? String(party._id) : "";
     }
   }
@@ -286,7 +310,7 @@ router.post("/", async (req, res) => {
     if (!requireAdminUser(req, res)) return;
     const userId = getDataOwnerId(req.user);
     const data = withReceiptFlag(
-      await withPartyId(stripOwnership(req.body), userId),
+      await withPartyId(stripOwnership(req.body), userId, req.businessOwnerId),
     );
     const payment = new Payment({
       ...data,
@@ -334,7 +358,7 @@ router.patch("/:id", async (req, res) => {
     if (!requireAdminUser(req, res)) return;
     const userId = getDataOwnerId(req.user);
     const data = withReceiptFlag(
-      await withPartyId(stripOwnership(req.body), userId),
+      await withPartyId(stripOwnership(req.body), userId, req.businessOwnerId),
     );
     const filter = {
       _id: req.params.id,

@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const BusinessOwner = require("../models/BusinessOwner");
 const GhausiaLot = require("../models/GhausiaLot");
 const Party = require("../models/Party");
 const Payment = require("../models/Payment");
@@ -69,7 +70,7 @@ router.get("/summary", async (req, res) => {
             : getScopedFilter(req, { deletedAt: null }),
         );
 
-    const [statusAgg, paymentAgg, paymentDetailAgg, activePartyIds, totalParties] =
+    const [statusAgg, paymentAgg, paymentDetailAgg, activePartyIds, totalParties, activeOwners] =
       await Promise.all([
         GhausiaLot.aggregate([
           { $match: aggLotFilter },
@@ -108,7 +109,7 @@ router.get("/summary", async (req, res) => {
             $group: {
               _id: {
                 type: "$type",
-                isOwner: { $eq: ["$partyLower", "owner"] },
+                partyLower: "$partyLower",
               },
               total: { $sum: "$amount" },
               count: { $sum: 1 },
@@ -120,7 +121,14 @@ router.get("/summary", async (req, res) => {
           partyId: { $exists: true, $nin: ["", null] },
         }),
         partyCountPromise,
+        BusinessOwner.find({ userId, deletedAt: null }).select("name").lean(),
       ]);
+
+    const ownerNamesLower = new Set(["owner"]);
+    for (const bo of activeOwners || []) {
+      const nm = String(bo?.name || "").trim().toLowerCase();
+      if (nm) ownerNamesLower.add(nm);
+    }
 
     const byStatus = {};
     let totalLots = 0;
@@ -157,16 +165,22 @@ router.get("/summary", async (req, res) => {
 
     paymentDetailAgg.forEach((row) => {
       const type = String(row._id?.type || "");
-      const isOwner = Boolean(row._id?.isOwner);
+      const partyLower = String(row._id?.partyLower || "").trim().toLowerCase();
       const total = Number(row.total || 0);
       const count = Number(row.count || 0);
       paymentCount += count;
-      if (type === "Received" && isOwner) receivedFromOwner += total;
-      if (type === "Received" && !isOwner) {
-        receivedFromParties += total;
-        if (isParty(req.user)) partyReceivedTotal += total;
+      if (type === "Received") {
+        const isOwnerRecv = ownerNamesLower.has(partyLower) || partyLower === "";
+        if (isOwnerRecv) {
+          receivedFromOwner += total;
+        } else {
+          receivedFromParties += total;
+          if (isParty(req.user)) partyReceivedTotal += total;
+        }
       }
-      if (type === "Paid" && !isOwner) paidToNonOwnerParties += total;
+      if (type === "Paid" && !ownerNamesLower.has(partyLower)) {
+        paidToNonOwnerParties += total;
+      }
     });
 
     const isPartyUser = isParty(req.user);

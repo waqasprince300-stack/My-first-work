@@ -5,6 +5,7 @@ const Party = require("../models/Party");
 const GhausiaLot = require("../models/GhausiaLot");
 const Payment = require("../models/Payment");
 const PartyEdit = require("../models/PartyEdit");
+const OwnerBill = require("../models/OwnerBill");
 const {
   getDataOwnerId,
   getOwnerFilter,
@@ -25,6 +26,7 @@ const { resolvePartyEditsMediaMeta } = require("../utils/partyEditMeta");
 const mapPayment = (doc) => ({ ...doc, id: String(doc._id) });
 const mapOwner = (doc) => ({ ...doc, id: String(doc._id) });
 const mapPartyEdit = (doc) => ({ ...doc, id: String(doc._id) });
+const mapOwnerBill = (doc) => ({ ...doc, id: String(doc._id) });
 
 const ghausiaLotsFilter = (req, { scopeAll, partyScopeAll }) => {
   if (partyScopeAll && isParty(req.user)) {
@@ -187,34 +189,18 @@ function partyBusinessOwnersFromLots(lotArrays, ownerNameMap) {
   }
   return [...seen.values()];
 }
-const { getCached, setCached, getCacheVersion } = require("../utils/requestCache");
-
 router.get("/", async (req, res) => {
   try {
     const includeReceipts =
       String(req.query.includeReceipts || "").toLowerCase() === "1" ||
       req.query.includeReceipts === "true";
-    const minimal =
-      String(req.query.minimal || "").toLowerCase() === "1" ||
-      req.query.minimal === "true";
     const scopeOnly = String(req.query.scopeOnly || "").toLowerCase();
     const isWorkspaceScopedOnly = scopeOnly === "workspace";
-    
-    // Cache key specific to user and payload shape
-    const cacheKey = `bootstrap:${req.user._id}:${req.user.partyId || ""}:${minimal}:${includeReceipts}:${scopeOnly}:${req.query.scope || ""}:${req.query.partyScope || ""}:${req.businessOwnerId || ""}`;
-    const cached = getCached("bootstrap", cacheKey);
-    if (cached) return res.json(cached);
 
-    const expectedVersion = getCacheVersion("bootstrap");
-
-    // Intercept res.json to cache only successful responses for 5 seconds
-    const originalJson = res.json;
-    res.json = function (body) {
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        setCached("bootstrap", cacheKey, body, 5000, expectedVersion);
-      }
-      return originalJson.call(this, body);
-    };
+    // No response caching here: an in-memory TTL cache is per Node process, so on hosts that
+    // run several app processes (cPanel / LiteSpeed) a write cleared only one process's copy and
+    // other processes kept serving the old snapshot for a few seconds (old totals flashing in UI).
+    res.set("Cache-Control", "no-store");
 
     const receiptSelect = includeReceipts
       ? ""
@@ -263,7 +249,7 @@ router.get("/", async (req, res) => {
 
       // Single superset payload (both ?minimal=1 and full calls): client derives active workspace
       // slices in memory, avoiding duplicate single-workspace + all-workspace MongoDB queries.
-      const [parties, reportingLots, reportingPayments, reportingPartyEdits] =
+      const [parties, reportingLots, reportingPayments, reportingPartyEdits, reportingOwnerBills] =
         await Promise.all([
           Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
           fetchGhausiaLots(
@@ -277,6 +263,9 @@ router.get("/", async (req, res) => {
             { scopeAll: true, partyScopeAll: false },
             receiptSelect,
           ),
+          OwnerBill.find({ userId })
+            .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
+            .lean(),
         ]);
 
       return res.json({
@@ -286,6 +275,7 @@ router.get("/", async (req, res) => {
           lots: reportingLots,
           payments: reportingPayments,
           partyEdits: reportingPartyEdits,
+          ownerBills: reportingOwnerBills.map(mapOwnerBill),
         },
       });
     }

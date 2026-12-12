@@ -774,7 +774,12 @@ router.patch("/:id", async (req, res) => {
       return res.status(404).json({ message: "Party edit not found" });
     }
     if (!targetLotPartyId && partyEdit.lotId) {
-      const lt = await GhausiaLot.findById(partyEdit.lotId).select("partyId").lean();
+      const lt = await GhausiaLot.findOne({
+        _id: partyEdit.lotId,
+        userId: getDataOwnerId(req.user),
+      })
+        .select("partyId")
+        .lean();
       targetLotPartyId = String(lt?.partyId || "");
     }
     emitOrgChange(req, "partyEdit", {
@@ -1010,13 +1015,7 @@ router.put("/lot/:lotId", async (req, res) => {
 
     const loadLotForNotify = async () => {
       try {
-        const byOwner = await GhausiaLot.findOne({ _id: lotId, userId }).lean();
-        if (byOwner) return byOwner;
-      } catch {
-        /* ignore */
-      }
-      try {
-        return await GhausiaLot.findById(lotId).lean();
+        return await GhausiaLot.findOne({ _id: lotId, userId }).lean();
       } catch {
         return null;
       }

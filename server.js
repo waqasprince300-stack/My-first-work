@@ -10,12 +10,13 @@ const http = require("http");
 const socketIO = require("socket.io");
 const connectDB = require("./config/db");
 const errorHandler = require("./middleware/errorHandler");
-const { authLimiter, apiLimiter } = require("./middleware/rateLimit");
+const { apiLimiter } = require("./middleware/rateLimit");
 const authenticate = require("./middleware/auth");
 const {
   requireApproved,
   requireTenantAdmin,
   requireSuperAdmin,
+  requireBusinessPortalUser,
   isOwnerAdminApproved,
 } = require("./middleware/auth");
 const {
@@ -208,8 +209,8 @@ app.param("id", (req, res, next, id) => {
 });
 
 // ✅ Routes
-app.use("/api", authRouter);
 app.use("/api", apiLimiter);
+app.use("/api", authRouter);
 app.use("/api/users", authenticate, requireApproved, usersRouter);
 app.use("/api/approval-users", authenticate, requireApproved, usersRouter);
 app.use("/api/approvals/users", authenticate, requireApproved, usersRouter);
@@ -231,6 +232,7 @@ app.use(
   "/api/collections",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   collectionsRouter,
 );
@@ -238,6 +240,7 @@ app.use(
   "/api/parties",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwnerAllowMissing,
   partiesRouter,
 );
@@ -245,6 +248,7 @@ app.use(
   "/api/ghausiaLots",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   ghausiaLotsRouter,
 );
@@ -252,6 +256,7 @@ app.use(
   "/api/payments",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   paymentsRouter,
 );
@@ -259,6 +264,7 @@ app.use(
   "/api/ownerBills",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   ownerBillsRouter,
 );
@@ -266,6 +272,7 @@ app.use(
   "/api/partyLedger",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   partyLedgerRouter,
 );
@@ -273,6 +280,7 @@ app.use(
   "/api/partyEdits",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwnerAllowArchivedRead,
   partyEditsRouter,
 );
@@ -280,6 +288,7 @@ app.use(
   "/api/rateCalculations",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   rateCalculationsRouter,
 );
@@ -287,6 +296,7 @@ app.use(
   "/api/savedDesigns",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   savedDesignsRouter,
 );
@@ -294,6 +304,7 @@ app.use(
   "/api/dashboard",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwner,
   dashboardRouter,
 );
@@ -307,6 +318,7 @@ app.use(
   "/api/bootstrap",
   authenticate,
   requireApproved,
+  requireBusinessPortalUser,
   resolveBusinessOwnerAllowMissing,
   bootstrapRouter,
 );

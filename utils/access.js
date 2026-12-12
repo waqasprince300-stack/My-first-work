@@ -1,9 +1,5 @@
 const mongoose = require("mongoose");
 const BusinessOwner = require("../models/BusinessOwner");
-const { getCached, setCached } = require("./requestCache");
-
-const BUSINESS_OWNER_CACHE = "businessOwner";
-const BUSINESS_OWNER_TTL_MS = 30_000;
 
 const isTenantAdmin = (user) => user?.role === "admin";
 const isParty = (user) => user?.role === "party";
@@ -220,42 +216,18 @@ const createBusinessOwnerResolver =
         const allowArchived =
           allowArchivedOnRead &&
           (req.method === "GET" || req.method === "HEAD");
-        const cacheKey = `${userId}:${cleanRequestedId}${allowArchived ? ":any" : ""}`;
-        owner = getCached(BUSINESS_OWNER_CACHE, cacheKey);
-        if (!owner) {
-          const query = {
-            _id: cleanRequestedId,
-            userId,
-            ...(allowArchived ? {} : { status: "active", deletedAt: null }),
-          };
-          owner = await BusinessOwner.findOne(query).lean();
-          if (owner) {
-            setCached(
-              BUSINESS_OWNER_CACHE,
-              cacheKey,
-              owner,
-              BUSINESS_OWNER_TTL_MS,
-            );
-          }
-        }
+        const query = {
+          _id: cleanRequestedId,
+          userId,
+          ...(allowArchived ? {} : { status: "active", deletedAt: null }),
+        };
+        owner = await BusinessOwner.findOne(query).lean();
         if (!owner) {
           return res.status(404).json({ message: "Business owner not found" });
         }
         req.businessOwnerId = String(owner._id);
       } else {
-        const cacheKey = `${userId}:default`;
-        owner = getCached(BUSINESS_OWNER_CACHE, cacheKey);
-        if (!owner) {
-          owner = await ensureDefaultBusinessOwner(req.user);
-          if (owner) {
-            setCached(
-              BUSINESS_OWNER_CACHE,
-              cacheKey,
-              owner,
-              BUSINESS_OWNER_TTL_MS,
-            );
-          }
-        }
+        owner = await ensureDefaultBusinessOwner(req.user);
         if (!owner) {
           if (allowMissing) {
             req.businessOwnerId = null;

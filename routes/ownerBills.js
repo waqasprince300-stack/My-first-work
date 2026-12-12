@@ -673,6 +673,7 @@ async function rollbackFinalizedBillLinks(req, bill, matchBillRef, userId) {
 router.get("/", async (req, res) => {
   try {
     if (!requireAdminUser(req, res)) return;
+    res.set("Cache-Control", "no-store");
     const userId = getDataOwnerId(req.user);
     const filter = { userId };
     const bizId = req.businessOwnerId || req.query.businessOwnerId;

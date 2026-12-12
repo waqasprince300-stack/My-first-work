@@ -27,10 +27,8 @@ const { emitOrgChange } = require("../utils/realtime");
 const {
   notifyLotRejected,
   notifyLotPendingReview,
-  notifyLotAssigned,
   notifyLotDispatched,
   notifyLotApproved,
-  notifyLotUpdated,
   notifyLotDeleted,
 } = require("../utils/lotNotifications");
 
@@ -1808,8 +1806,12 @@ router.patch("/:id", async (req, res) => {
       throw mainUpdateErr;
     }
 
+    let dispatchNotifyLots = [];
+
     if (pendingRelinkDupatta) {
       const { existingDupatta, dupattaLotData, hasExplicitDupattaDescription } = pendingRelinkDupatta;
+      const prevDupPartyId = String(existingDupatta.partyId || "");
+      const prevDupStatus = normalizeStatus(existingDupatta.status);
       existingDupatta.linkedLotId = lot._id;
       if (dupattaLotData.ownerBillingChoice !== undefined) existingDupatta.ownerBillingChoice = dupattaLotData.ownerBillingChoice;
       if (dupattaLotData.partyId !== undefined) existingDupatta.partyId = dupattaLotData.partyId;
@@ -1833,9 +1835,24 @@ router.patch("/:id", async (req, res) => {
       }
       await existingDupatta.save();
       await syncPartyLedgerForLot(existingDupatta.toObject({ virtuals: true }), userId, effectiveBizOwnerId);
-      emitOrgChange(req, "lot", { lotId: String(existingDupatta._id) });
+      const nextDupPartyId = String(existingDupatta.partyId || "");
+      const nextDupStatus = normalizeStatus(existingDupatta.status);
+      const dupDispatched = nextDupStatus === "dispatched" && Boolean(nextDupPartyId) && (prevDupStatus !== "dispatched" || prevDupPartyId !== nextDupPartyId);
+      const dupAssigned = !dupDispatched && Boolean(nextDupPartyId) && prevDupPartyId !== nextDupPartyId;
+      emitOrgChange(req, "lot", {
+        lotId: String(existingDupatta._id),
+        partyId: nextDupPartyId,
+        previousPartyId: prevDupPartyId,
+        adminOnly: !nextDupPartyId && !prevDupPartyId,
+        ...(dupDispatched ? { action: "lot_dispatched", linkPath: `/party-ledger?lotId=${encodeURIComponent(String(existingDupatta._id))}` } : {}),
+        ...(dupAssigned ? { action: "lot_assigned", linkPath: `/party-ledger?lotId=${encodeURIComponent(String(existingDupatta._id))}` } : {}),
+      });
+      if (dupDispatched) dispatchNotifyLots.push(existingDupatta.toObject({ virtuals: true }));
       updatedLinkedLot = existingDupatta;
     } else if (pendingLinkedUpdate) {
+      const prevLinked = await GhausiaLot.findOne({ _id: existing.linkedLotId, userId })
+        .select("partyId status")
+        .lean();
       updatedLinkedLot = await GhausiaLot.findOneAndUpdate(
         { _id: existing.linkedLotId, userId },
         pendingLinkedUpdate,
@@ -1843,7 +1860,21 @@ router.patch("/:id", async (req, res) => {
       );
       if (updatedLinkedLot) {
         await syncPartyLedgerForLot(updatedLinkedLot.toObject({ virtuals: true }), userId, effectiveBizOwnerId);
-        emitOrgChange(req, "lot", { lotId: String(updatedLinkedLot._id) });
+        const prevDupPartyId = String(prevLinked?.partyId || "");
+        const prevDupStatus = normalizeStatus(prevLinked?.status);
+        const nextDupPartyId = String(updatedLinkedLot.partyId || "");
+        const nextDupStatus = normalizeStatus(updatedLinkedLot.status);
+        const dupDispatched = nextDupStatus === "dispatched" && Boolean(nextDupPartyId) && (prevDupStatus !== "dispatched" || prevDupPartyId !== nextDupPartyId);
+        const dupAssigned = !dupDispatched && Boolean(nextDupPartyId) && prevDupPartyId !== nextDupPartyId;
+        emitOrgChange(req, "lot", {
+          lotId: String(updatedLinkedLot._id),
+          partyId: nextDupPartyId,
+          previousPartyId: prevDupPartyId,
+          adminOnly: !nextDupPartyId && !prevDupPartyId,
+          ...(dupDispatched ? { action: "lot_dispatched", linkPath: `/party-ledger?lotId=${encodeURIComponent(String(updatedLinkedLot._id))}` } : {}),
+          ...(dupAssigned ? { action: "lot_assigned", linkPath: `/party-ledger?lotId=${encodeURIComponent(String(updatedLinkedLot._id))}` } : {}),
+        });
+        if (dupDispatched) dispatchNotifyLots.push(updatedLinkedLot.toObject({ virtuals: true }));
       }
     } else if (pendingSyncMainPieces) {
       updatedLinkedLot = await GhausiaLot.findOneAndUpdate(
@@ -1857,7 +1888,11 @@ router.patch("/:id", async (req, res) => {
           userId,
           effectiveBizOwnerId,
         );
-        emitOrgChange(req, "lot", { lotId: String(updatedLinkedLot._id) });
+        emitOrgChange(req, "lot", {
+          lotId: String(updatedLinkedLot._id),
+          partyId: String(updatedLinkedLot.partyId || ""),
+          adminOnly: !updatedLinkedLot.partyId,
+        });
       }
     }
 
@@ -1877,15 +1912,23 @@ router.patch("/:id", async (req, res) => {
 
     if (newDupattaLot) {
       await syncPartyLedgerForLot(newDupattaLot, userId, effectiveBizOwnerId);
-      emitOrgChange(req, "lot", { lotId: String(newDupattaLot._id) });
+      emitOrgChange(req, "lot", {
+        lotId: String(newDupattaLot._id),
+        partyId: String(newDupattaLot.partyId || ""),
+        adminOnly: !newDupattaLot.partyId,
+      });
     }
     if (dupattaToDelete && String(dupattaToDelete) !== String(existing._id)) {
-      await GhausiaLot.findOneAndDelete({ _id: dupattaToDelete, userId });
+      const deletedDup = await GhausiaLot.findOneAndDelete({ _id: dupattaToDelete, userId }).lean();
       await Promise.all([
         PartyLedger.deleteMany({ lotId: String(dupattaToDelete), userId }),
         PartyEdit.deleteMany({ lotId: String(dupattaToDelete), userId }),
       ]);
-      emitOrgChange(req, "lot", { lotId: String(dupattaToDelete) });
+      emitOrgChange(req, "lot", {
+        lotId: String(dupattaToDelete),
+        partyId: String(deletedDup?.partyId || ""),
+        adminOnly: !deletedDup?.partyId,
+      });
     }
 
     // ── If lot was moved to a new workspace, migrate PartyLedger/PartyEdit + move linked lot ──
@@ -1901,7 +1944,11 @@ router.patch("/:id", async (req, res) => {
           movedLotIds.push(String(linkedMoved._id));
           updatedLinkedLot = linkedMoved;
           await syncPartyLedgerForLot(linkedMoved.toObject({ virtuals: true }), userId, moveTarget);
-          emitOrgChange(req, "lot", { lotId: String(linkedMoved._id) });
+          emitOrgChange(req, "lot", {
+            lotId: String(linkedMoved._id),
+            partyId: String(linkedMoved.partyId || ""),
+            adminOnly: !linkedMoved.partyId,
+          });
         }
       }
       await Promise.all([
@@ -1917,7 +1964,6 @@ router.patch("/:id", async (req, res) => {
       ]);
     }
 
-    let dispatchNotifyLots = [];
     const oldPartyId = String(existing.partyId || "");
     const newPartyId = String(lotObj.partyId || "");
     if (becamePendingApproval) {

@@ -22,10 +22,50 @@ const defaultKhataState = () => {
   };
 };
 
+const MAX_KHATA_BUSINESSES = 50;
+const MAX_KHATA_CONTACTS = 2000;
+const MAX_KHATA_ENTRIES = 15000;
+
 const sanitizeKhataPayload = (body = {}) => {
+  if (body.businesses !== undefined && !Array.isArray(body.businesses)) {
+    const err = new Error("Invalid businesses payload");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (body.contacts !== undefined && !Array.isArray(body.contacts)) {
+    const err = new Error("Invalid contacts payload");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (body.entries !== undefined && !Array.isArray(body.entries)) {
+    const err = new Error("Invalid entries payload");
+    err.statusCode = 400;
+    throw err;
+  }
+
   const businesses = Array.isArray(body.businesses) ? body.businesses : [];
   const contacts = Array.isArray(body.contacts) ? body.contacts : [];
   const entries = Array.isArray(body.entries) ? body.entries : [];
+
+  if (
+    businesses.length > MAX_KHATA_BUSINESSES ||
+    contacts.length > MAX_KHATA_CONTACTS ||
+    entries.length > MAX_KHATA_ENTRIES
+  ) {
+    const err = new Error("Personal Khata size limit exceeded");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (
+    businesses.some((b) => !b || typeof b !== "object" || Array.isArray(b)) ||
+    contacts.some((c) => !c || typeof c !== "object" || Array.isArray(c)) ||
+    entries.some((e) => !e || typeof e !== "object" || Array.isArray(e))
+  ) {
+    const err = new Error("Invalid Personal Khata item format");
+    err.statusCode = 400;
+    throw err;
+  }
+
   let activeBusinessId = String(body.activeBusinessId || "").trim();
 
   const normalizedBusinesses = businesses.length
@@ -99,8 +139,8 @@ router.put("/", authenticate, requireApproved, async (req, res) => {
     res.json(toResponse(doc));
   } catch (error) {
     res
-      .status(500)
-      .json({ message: "Error saving Personal Khata", error: error.message });
+      .status(error?.statusCode === 400 ? 400 : 500)
+      .json({ message: error?.statusCode === 400 ? error.message : "Error saving Personal Khata", error: error.message });
   }
 });
 

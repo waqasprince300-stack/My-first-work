@@ -1,13 +1,6 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-const {
-  getCached,
-  setCached,
-  invalidateCached,
-} = require("../utils/requestCache");
 
-const AUTH_USER_CACHE = "authUser";
-const AUTH_USER_TTL_MS = 60_000;
 const AUTH_USER_FIELDS = [
   "name",
   "email",
@@ -24,26 +17,18 @@ const AUTH_USER_FIELDS = [
 
 const { getJwtSecret } = require("../utils/jwt");
 
-const getCachedAuthUser = async (userId) => {
+/** Load the latest user state straight from MongoDB so multi-process deployments enforce instant disables/party reassignments. */
+const fetchFreshAuthUser = async (userId) => {
   const idStr = String(userId || "").trim();
   if (!idStr) return null;
-  let user = getCached(AUTH_USER_CACHE, idStr);
-  if (!user) {
-    user = await User.findById(idStr)
-      .select(AUTH_USER_FIELDS.join(" "))
-      .lean();
-    if (user) {
-      setCached(AUTH_USER_CACHE, idStr, user, AUTH_USER_TTL_MS);
-    }
-  }
-  return user;
+  return User.findById(idStr).select(AUTH_USER_FIELDS.join(" ")).lean();
 };
 
 const isOwnerAdminApproved = async (user) => {
   if (!user || user.role !== "party") return true;
   const ownerId = user.ownerId || user.approvedBy;
   if (!ownerId) return false;
-  const owner = await getCachedAuthUser(ownerId);
+  const owner = await fetchFreshAuthUser(ownerId);
   return Boolean(owner && owner.status === "approved");
 };
 
@@ -57,7 +42,7 @@ const authenticate = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, getJwtSecret());
-    const user = await getCachedAuthUser(decoded.id);
+    const user = await fetchFreshAuthUser(decoded.id);
 
     if (!user) {
       return res.status(401).json({ message: "User no longer exists" });
@@ -112,19 +97,31 @@ const requireSuperAdmin = (req, res, next) => {
   next();
 };
 
+/** Approved business workspace participant — strictly organization admins or linked party logins. */
+const requireBusinessPortalUser = (req, res, next) => {
+  if (
+    req.user?.status !== "approved" ||
+    (req.user?.role !== "admin" && req.user?.role !== "party")
+  ) {
+    return res
+      .status(403)
+      .json({ message: "Business workspace access required" });
+  }
+
+  next();
+};
+
 /** @deprecated Use requireTenantAdmin */
 const requireAdmin = requireTenantAdmin;
 
-const invalidateAuthUserCache = (userId) => {
-  if (userId != null && userId !== "") {
-    invalidateCached(AUTH_USER_CACHE, String(userId));
-  }
-};
+/** Legacy export retained as a no-op since auth lookups bypass per-process TTL caching. */
+const invalidateAuthUserCache = () => {};
 
 module.exports = authenticate;
 module.exports.requireApproved = requireApproved;
 module.exports.requireTenantAdmin = requireTenantAdmin;
 module.exports.requireSuperAdmin = requireSuperAdmin;
+module.exports.requireBusinessPortalUser = requireBusinessPortalUser;
 module.exports.requireAdmin = requireAdmin;
 module.exports.invalidateAuthUserCache = invalidateAuthUserCache;
 module.exports.isOwnerAdminApproved = isOwnerAdminApproved;

@@ -2,6 +2,8 @@ const express = require("express");
 const router = express.Router();
 const Notification = require("../models/Notification");
 const Announcement = require("../models/Announcement");
+const User = require("../models/User");
+const { requireBusinessPortalUser } = require("../middleware/auth");
 const {
   getDataOwnerId,
   isParty,
@@ -14,6 +16,35 @@ const { calculatePartyMotivation, calculateAllPartiesMotivation } = require("../
 
 router.param("id", validateObjectIdParam);
 
+const MAX_PUSH_SUBSCRIPTIONS_PER_USER = 10;
+
+function sanitizePushSubscription(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const endpoint = typeof raw.endpoint === "string" ? raw.endpoint.trim() : "";
+  if (!endpoint || endpoint.length > 1000) return null;
+  let parsed;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return null;
+  }
+  const isLocalDev =
+    process.env.NODE_ENV !== "production" &&
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+  if (parsed.protocol !== "https:" && !isLocalDev) return null;
+
+  const p256dh = typeof raw.keys?.p256dh === "string" ? raw.keys.p256dh.trim() : "";
+  const auth = typeof raw.keys?.auth === "string" ? raw.keys.auth.trim() : "";
+  if (!p256dh || !auth || p256dh.length > 512 || auth.length > 512) return null;
+
+  return {
+    endpoint,
+    expirationTime: raw.expirationTime ?? null,
+    keys: { p256dh, auth },
+  };
+}
+
 const serialize = (doc) => {
   const o = doc.toObject ? doc.toObject() : doc;
   return {
@@ -23,7 +54,7 @@ const serialize = (doc) => {
 };
 
 /** GET /notifications — newest first, max 50 */
-router.get("/", async (req, res) => {
+router.get("/", requireBusinessPortalUser, async (req, res) => {
   try {
     const userId = req.user._id;
     const rows = await Notification.find({ userId })
@@ -39,7 +70,7 @@ router.get("/", async (req, res) => {
 });
 
 /** GET /notifications/unread-count */
-router.get("/unread-count", async (req, res) => {
+router.get("/unread-count", requireBusinessPortalUser, async (req, res) => {
   try {
     const count = await Notification.countDocuments({
       userId: req.user._id,
@@ -54,7 +85,7 @@ router.get("/unread-count", async (req, res) => {
 });
 
 /** PATCH /notifications/:id/read */
-router.patch("/:id/read", async (req, res) => {
+router.patch("/:id/read", requireBusinessPortalUser, async (req, res) => {
   try {
     const row = await Notification.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id },
@@ -79,7 +110,7 @@ router.patch("/:id/read", async (req, res) => {
 });
 
 /** POST /notifications/read-all */
-router.post("/read-all", async (req, res) => {
+router.post("/read-all", requireBusinessPortalUser, async (req, res) => {
   try {
     const result = await Notification.updateMany(
       { userId: req.user._id, readAt: null },
@@ -98,7 +129,7 @@ router.post("/read-all", async (req, res) => {
 });
 
 /** POST /notifications/read-by-context */
-router.post("/read-by-context", async (req, res) => {
+router.post("/read-by-context", requireBusinessPortalUser, async (req, res) => {
   try {
     const userId = req.user._id;
     const { category, type, types, lotId } = req.body || {};
@@ -166,33 +197,51 @@ router.post("/read-by-context", async (req, res) => {
 });
 
 /** POST /notifications/subscribe */
-router.post("/subscribe", async (req, res) => {
+router.post("/subscribe", requireBusinessPortalUser, async (req, res) => {
   try {
-    const subscription = req.body;
-    if (!subscription || !subscription.endpoint) {
-      return res.status(400).json({ message: "Invalid subscription" });
+    const cleanSub = sanitizePushSubscription(req.body);
+    if (!cleanSub) {
+      return res.status(400).json({ message: "Invalid push subscription" });
     }
 
-    const User = require("../models/User");
     const user = await User.findById(req.user._id).select("+pushSubscriptions");
-    
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    // Check if subscription already exists
-    const exists = user.pushSubscriptions.some(
-      (sub) => sub.endpoint === subscription.endpoint
+    // Shared-browser guard: detach this browser endpoint from any previous user account on the device.
+    await User.updateMany(
+      { _id: { $ne: user._id }, "pushSubscriptions.endpoint": cleanSub.endpoint },
+      { $pull: { pushSubscriptions: { endpoint: cleanSub.endpoint } } },
     );
 
-    if (!exists) {
-      user.pushSubscriptions.push(subscription);
-      await user.save();
-    }
+    const existingSubs = Array.isArray(user.pushSubscriptions) ? user.pushSubscriptions : [];
+    const deduped = existingSubs.filter((sub) => sub?.endpoint !== cleanSub.endpoint);
+    deduped.push(cleanSub);
+    user.pushSubscriptions = deduped.slice(-MAX_PUSH_SUBSCRIPTIONS_PER_USER);
+    await user.save();
 
     res.status(201).json({ message: "Subscribed successfully" });
   } catch (error) {
     res.status(500).json({ message: "Error subscribing", error: error.message });
+  }
+});
+
+/** POST /notifications/unsubscribe — remove this device's push endpoint from current account on logout */
+router.post("/unsubscribe", async (req, res) => {
+  try {
+    const endpoint =
+      typeof req.body?.endpoint === "string" ? req.body.endpoint.trim() : "";
+    if (!endpoint) {
+      return res.json({ message: "No endpoint provided" });
+    }
+    await User.updateOne(
+      { _id: req.user._id },
+      { $pull: { pushSubscriptions: { endpoint } } },
+    );
+    res.json({ message: "Unsubscribed successfully" });
+  } catch (error) {
+    res.status(500).json({ message: "Error unsubscribing", error: error.message });
   }
 });
 
@@ -246,9 +295,9 @@ router.post("/broadcast", async (req, res) => {
 });
 
 /** GET /notifications/active-broadcasts */
-router.get("/active-broadcasts", async (req, res) => {
+router.get("/active-broadcasts", requireBusinessPortalUser, async (req, res) => {
   try {
-    const ownerId = req.user.ownerId || req.user._id;
+    const ownerId = getDataOwnerId(req.user);
     // User might be a party, check if they are the target
     const partyId = req.user.partyId || null;
     
