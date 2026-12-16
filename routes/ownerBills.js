@@ -9,8 +9,16 @@ const PartyLedger = require("../models/PartyLedger");
 const { getDataOwnerId, requireAdminUser } = require("../utils/access");
 const { emitOrgChange } = require("../utils/realtime");
 const { toDateOrNow, toIsoDateString } = require("../utils/dateHelpers");
+const {
+  toSafeNum,
+  sanitizeBillPayload,
+  computeCascadeNextBillTotals,
+} = require("../utils/ownerBillMath");
 
-const normalize = (doc) => ({ ...doc.toObject(), id: doc._id.toString() });
+const normalize = (doc) => {
+  const obj = typeof doc?.toObject === "function" ? doc.toObject() : doc;
+  return { ...obj, id: obj._id.toString() };
+};
 
 const isValidObjectId = (val) =>
   typeof val === "string"
@@ -34,103 +42,7 @@ const formatLotLinkedKey = (item) => {
   return key;
 };
 
-const toSafeNum = (val) => {
-  const n = Number(val);
-  return Number.isFinite(n) ? n : 0;
-};
-
-const sanitizeBillPayload = (body = {}) => {
-  const bookNo = Math.max(1, Math.floor(toSafeNum(body.bookNo || 1)));
-  const billNo = Math.max(1, Math.floor(toSafeNum(body.billNo || 1)));
-  const date =
-    String(body.date || "").trim() || toIsoDateString(new Date());
-  const ownerName = String(body.ownerName || "").trim();
-  const notes = String(body.notes || "");
-  const status = body.status === "draft" ? "draft" : "finalized";
-
-  const lots = (Array.isArray(body.lots) ? body.lots : []).map((l) => {
-    const qty = Math.max(0, toSafeNum(l?.quantity));
-    const rate = Math.max(0, toSafeNum(l?.rate));
-    const amount = Math.max(0, toSafeNum(l?.amount));
-    return {
-      lotId: String(l?.lotId || "").trim(),
-      lotNo: String(l?.lotNo || l?.lotNumber || "").trim(),
-      designNo: String(l?.designNo || "").trim(),
-      suitComponent: String(l?.suitComponent || "main").trim(),
-      isRework: Boolean(l?.isRework),
-      quantity: qty,
-      rate,
-      amount,
-      ...(l?.preBillRate != null ? { preBillRate: toSafeNum(l.preBillRate) } : {}),
-      ...(l?.preBillAmount != null ? { preBillAmount: toSafeNum(l.preBillAmount) } : {}),
-      ...(l?.preBillStatus ? { preBillStatus: String(l.preBillStatus).trim().toLowerCase() } : {}),
-      ...(l?.preBillChildStatus
-        ? { preBillChildStatus: String(l.preBillChildStatus).trim().toLowerCase() }
-        : {}),
-      note: String(l?.note || ""),
-    };
-  });
-
-  const unpaidPreviousBills = (
-    Array.isArray(body.unpaidPreviousBills) ? body.unpaidPreviousBills : []
-  ).map((b) => ({
-    billNo: String(b?.billNo || "").trim(),
-    amount: Math.max(0, toSafeNum(b?.amount)),
-    note: String(b?.note || ""),
-  }));
-
-  const paymentsReceived = (
-    Array.isArray(body.paymentsReceived) ? body.paymentsReceived : []
-  ).map((p) => ({
-    paymentId: String(p?.paymentId || "").trim(),
-    date: String(p?.date || "").trim() || date,
-    amount: Math.max(0, toSafeNum(p?.amount)),
-    note: String(p?.note || "Online / Cash received"),
-  }));
-
-  const deductions = (
-    Array.isArray(body.deductions) ? body.deductions : []
-  ).map((d) => ({
-    title: String(d?.title || "Katoti").trim(),
-    amount: Math.max(0, toSafeNum(d?.amount)),
-  }));
-
-  const sabqaBaqaya = toSafeNum(body.sabqaBaqaya);
-  const currentBillTotal = lots.reduce((sum, l) => sum + l.amount, 0);
-  const unpaidPreviousBillsTotal = unpaidPreviousBills.reduce(
-    (sum, b) => sum + b.amount,
-    0
-  );
-  const grossTotal = currentBillTotal + unpaidPreviousBillsTotal + sabqaBaqaya;
-  const totalPaymentsReceived = paymentsReceived.reduce(
-    (sum, p) => sum + p.amount,
-    0
-  );
-  const subTotalAfterPayments = grossTotal - totalPaymentsReceived;
-  const totalDeductions = deductions.reduce((sum, d) => sum + d.amount, 0);
-  const grandTotalBaqaya = subTotalAfterPayments - totalDeductions;
-
-  return {
-    bookNo,
-    billNo,
-    date,
-    ownerName,
-    lots,
-    currentBillTotal,
-    unpaidPreviousBills,
-    unpaidPreviousBillsTotal,
-    sabqaBaqaya,
-    grossTotal,
-    paymentsReceived,
-    totalPaymentsReceived,
-    subTotalAfterPayments,
-    deductions,
-    totalDeductions,
-    grandTotalBaqaya,
-    notes,
-    status,
-  };
-};
+// Bill payload sanitization & cascade math live in ../utils/ownerBillMath.js
 
 const bizScopeFilter = (bizId) => (bizId ? { businessOwnerId: bizId } : {});
 
@@ -372,9 +284,17 @@ function sendBillSaveError(res, error, fallbackMessage) {
     .json({ message: fallbackMessage, error: error?.message || "Unknown error" });
 }
 
-/** Clean up finalized bill ledger/lot links when deleting a bill or reverting it to draft. */
+/** Upsert the Tally marker Payment for a finalized OwnerBill. */
 async function upsertBillTallyPayment({ userId, bizId, bill, prevBill = null }) {
-  const tallyNote = `Bill Book ${bill.bookNo} - Bill #${bill.billNo} Finalized (Baqaya: Rs ${Number(bill.grandTotalBaqaya || 0).toLocaleString()})`;
+  const postSettled = toSafeNum(bill.totalPostBillSettled);
+  const issuedNet =
+    bill.issuedNetPayable != null
+      ? toSafeNum(bill.issuedNetPayable)
+      : toSafeNum(bill.grandTotalBaqaya) + postSettled;
+  const tallyNote =
+    postSettled > 0
+      ? `Bill Book ${bill.bookNo} - Bill #${bill.billNo} Finalized (Issued: Rs ${issuedNet.toLocaleString()}, Settled: -Rs ${postSettled.toLocaleString()}, Baqaya: Rs ${Number(bill.grandTotalBaqaya || 0).toLocaleString()})`
+      : `Bill Book ${bill.bookNo} - Bill #${bill.billNo} Finalized (Baqaya: Rs ${Number(bill.grandTotalBaqaya || 0).toLocaleString()})`;
   const matchOr = [{ ownerBillId: bill._id }];
   if (prevBill) {
     matchOr.push({
@@ -523,37 +443,24 @@ async function cascadeChainedSubsequentBills({
       continue;
     }
 
-    const nextGross =
-      toSafeNum(lb.currentBillTotal) +
-      toSafeNum(lb.unpaidPreviousBillsTotal) +
-      nextNewSabqa;
-    const nextSub = nextGross - toSafeNum(lb.totalPaymentsReceived);
-    const nextGrand = nextSub - toSafeNum(lb.totalDeductions);
+    const computedNext = computeCascadeNextBillTotals(lb, nextNewSabqa);
 
     await OwnerBill.updateOne(
       { _id: lb._id },
       {
-        $set: {
-          sabqaBaqaya: nextNewSabqa,
-          grossTotal: nextGross,
-          subTotalAfterPayments: nextSub,
-          grandTotalBaqaya: nextGrand,
-        },
+        $set: computedNext,
       },
     );
 
     const updatedObj = {
       ...lb.toObject(),
-      sabqaBaqaya: nextNewSabqa,
-      grossTotal: nextGross,
-      subTotalAfterPayments: nextSub,
-      grandTotalBaqaya: nextGrand,
+      ...computedNext,
     };
     await upsertBillTallyPayment({ userId, bizId, bill: updatedObj });
 
     updatedBillNos.push(lb.billNo);
     expectedOldSabqa = prevGrand;
-    nextNewSabqa = nextGrand;
+    nextNewSabqa = computedNext.grandTotalBaqaya;
   }
 
   return updatedBillNos;
@@ -594,6 +501,7 @@ async function rollbackFinalizedBillLinks(req, bill, matchBillRef, userId) {
           $or: [
             { isBillManualCash: true },
             {
+              billSettlementStage: { $ne: "post_bill" },
               note: {
                 $regex: new RegExp(
                   `^Cash received on Bill #${refBillNo}$|\\(Bill #${refBillNo}\\)$`,
@@ -627,6 +535,7 @@ async function rollbackFinalizedBillLinks(req, bill, matchBillRef, userId) {
           ownerBillId: null,
           billedInBillNo: null,
           billedInBookNo: null,
+          billSettlementStage: "",
         },
       },
     );
@@ -669,6 +578,283 @@ async function rollbackFinalizedBillLinks(req, bill, matchBillRef, userId) {
   });
 }
 
+const stripBillSubdocIds = (arr, fallbackMap = null) =>
+  (Array.isArray(arr) ? arr : []).map((entry) => {
+    const clean = { ...(entry || {}) };
+    delete clean._id;
+    delete clean.id;
+    if (fallbackMap && clean.lotId) {
+      const prevItem = fallbackMap.get(String(clean.lotId));
+      if (prevItem) {
+        if (clean.preBillRate == null && prevItem.preBillRate != null) {
+          clean.preBillRate = prevItem.preBillRate;
+        }
+        if (clean.preBillAmount == null && prevItem.preBillAmount != null) {
+          clean.preBillAmount = prevItem.preBillAmount;
+        }
+        if (clean.preBillStatus == null && prevItem.preBillStatus != null) {
+          clean.preBillStatus = prevItem.preBillStatus;
+        }
+        if (clean.preBillChildStatus == null && prevItem.preBillChildStatus != null) {
+          clean.preBillChildStatus = prevItem.preBillChildStatus;
+        }
+        if (clean.isRework === undefined && prevItem.isRework !== undefined) {
+          clean.isRework = prevItem.isRework;
+        }
+      }
+    }
+    return clean;
+  });
+
+/**
+ * Shared payment sync for both `paymentsReceived` (in_bill) and `postBillSettlements` (post_bill).
+ * Links existing Received rows cleanly, auto-creates manual cash rows where needed,
+ * and on PATCH removes deleted manual cash rows + unlinks unselected user payments without deleting them.
+ */
+async function syncBillReceivedAndPostSettlementPayments({
+  bill,
+  userId,
+  bizId,
+  prevBill = null,
+  unlinkRemoved = false,
+}) {
+  let billPaymentsUpdated = false;
+  const incomingPayments = bill.paymentsReceived || [];
+  const incomingPost = bill.postBillSettlements || [];
+  const activePayIds = [];
+
+  for (let i = 0; i < incomingPayments.length; i++) {
+    const p = incomingPayments[i];
+    const pid = String(p.paymentId || "").trim();
+    if (pid && isValidObjectId(pid)) {
+      const objId = new mongoose.Types.ObjectId(pid);
+      activePayIds.push(objId);
+
+      const existingPay = await Payment.findOne({
+        _id: objId,
+        userId,
+        ...bizScopeFilter(bizId),
+      });
+      if (existingPay) {
+        if (
+          existingPay.ownerBillId &&
+          String(existingPay.ownerBillId) !== String(bill._id)
+        ) {
+          const conflictingBill = await OwnerBill.findOne({
+            _id: existingPay.ownerBillId,
+            userId,
+            status: { $ne: "draft" },
+          })
+            .select("_id billNo")
+            .lean();
+          if (conflictingBill) {
+            console.warn(
+              `Skipped linking payment ${existingPay._id} to Bill #${bill.billNo}: already settled on Bill #${conflictingBill.billNo}`,
+            );
+            continue;
+          }
+        }
+        existingPay.ownerBillId = bill._id;
+        existingPay.billedInBillNo = bill.billNo;
+        existingPay.billedInBookNo = bill.bookNo;
+        existingPay.billSettlementStage = "in_bill";
+        const looksLikeManualBillCash =
+          Boolean(existingPay.isBillManualCash) ||
+          /^Cash received on Bill #|\(Bill #\d+\)$/i.test(
+            String(existingPay.note || "").trim(),
+          );
+        if (looksLikeManualBillCash) {
+          existingPay.amount = Number(p.amount || 0);
+          existingPay.date =
+            toIsoDateString(p.date || bill.date) || existingPay.date;
+          const cleanNote = String(p.note || "").trim();
+          const alreadyTagged = new RegExp(
+            `\\(Bill #${bill.billNo}\\)|Cash received on Bill #${bill.billNo}`,
+            "i",
+          ).test(cleanNote);
+          existingPay.note = cleanNote
+            ? alreadyTagged
+              ? cleanNote
+              : `${cleanNote} (Bill #${bill.billNo})`
+            : `Cash received on Bill #${bill.billNo}`;
+          existingPay.party = "Owner";
+        }
+        await existingPay.save();
+      }
+    } else if (Number(p.amount || 0) > 0) {
+      const newPayment = await Payment.create({
+        userId,
+        businessOwnerId: bizId,
+        type: "Received",
+        amount: Number(p.amount),
+        party: "Owner",
+        date:
+          toIsoDateString(p.date || bill.date) ||
+          toIsoDateString(new Date()),
+        note: p.note
+          ? `${p.note} (Bill #${bill.billNo})`
+          : `Cash received on Bill #${bill.billNo}`,
+        ownerBillId: bill._id,
+        billedInBillNo: bill.billNo,
+        billedInBookNo: bill.bookNo,
+        isBillManualCash: true,
+        billSettlementStage: "in_bill",
+      });
+      p.paymentId = String(newPayment._id);
+      activePayIds.push(newPayment._id);
+      billPaymentsUpdated = true;
+    }
+  }
+
+  for (let i = 0; i < incomingPost.length; i++) {
+    const s = incomingPost[i];
+    if (s.kind === "claim") {
+      if (s.paymentId) {
+        s.paymentId = "";
+        billPaymentsUpdated = true;
+      }
+      continue;
+    }
+    const pid = String(s.paymentId || "").trim();
+    if (pid && isValidObjectId(pid)) {
+      const objId = new mongoose.Types.ObjectId(pid);
+      activePayIds.push(objId);
+
+      const existingPay = await Payment.findOne({
+        _id: objId,
+        userId,
+        ...bizScopeFilter(bizId),
+      });
+      if (existingPay) {
+        if (
+          existingPay.ownerBillId &&
+          String(existingPay.ownerBillId) !== String(bill._id)
+        ) {
+          const conflictingBill = await OwnerBill.findOne({
+            _id: existingPay.ownerBillId,
+            userId,
+            status: { $ne: "draft" },
+          })
+            .select("_id billNo")
+            .lean();
+          if (conflictingBill) {
+            console.warn(
+              `Skipped post-bill linking payment ${existingPay._id} to Bill #${bill.billNo}: already settled on Bill #${conflictingBill.billNo}`,
+            );
+            continue;
+          }
+        }
+        existingPay.ownerBillId = bill._id;
+        existingPay.billedInBillNo = bill.billNo;
+        existingPay.billedInBookNo = bill.bookNo;
+        existingPay.billSettlementStage = "post_bill";
+        if (existingPay.isBillManualCash) {
+          existingPay.amount = Number(s.amount || 0);
+          existingPay.date =
+            toIsoDateString(s.date || bill.date) || existingPay.date;
+          const cleanNote = String(s.note || "").trim();
+          const alreadyTagged = new RegExp(
+            `\\(Bill #${bill.billNo}\\)|Cash received on Bill #${bill.billNo}`,
+            "i",
+          ).test(cleanNote);
+          existingPay.note = cleanNote
+            ? alreadyTagged
+              ? cleanNote
+              : `${cleanNote} (Bill #${bill.billNo})`
+            : `Cash received on Bill #${bill.billNo}`;
+          existingPay.party = "Owner";
+        }
+        await existingPay.save();
+      }
+    } else if (Number(s.amount || 0) > 0) {
+      const cleanNote = String(s.note || "").trim();
+      const newPayment = await Payment.create({
+        userId,
+        businessOwnerId: bizId,
+        type: "Received",
+        amount: Number(s.amount),
+        party: "Owner",
+        date:
+          toIsoDateString(s.date || bill.date) ||
+          toIsoDateString(new Date()),
+        note: cleanNote
+          ? `${cleanNote} (Bill #${bill.billNo})`
+          : `Cash received on Bill #${bill.billNo}`,
+        ownerBillId: bill._id,
+        billedInBillNo: bill.billNo,
+        billedInBookNo: bill.bookNo,
+        isBillManualCash: true,
+        billSettlementStage: "post_bill",
+      });
+      s.paymentId = String(newPayment._id);
+      activePayIds.push(newPayment._id);
+      billPaymentsUpdated = true;
+    }
+  }
+
+  if (unlinkRemoved) {
+    const refBillNo = prevBill ? prevBill.billNo : bill.billNo;
+    const refBookNo = prevBill ? prevBill.bookNo : bill.bookNo;
+
+    // Delete ONLY auto-created manual cash Received payments that were removed from this bill
+    await Payment.deleteMany({
+      userId,
+      ...bizScopeFilter(bizId),
+      type: "Received",
+      ownerBillId: bill._id,
+      _id: { $nin: activePayIds },
+      $or: [
+        { isBillManualCash: true },
+        {
+          billSettlementStage: { $ne: "post_bill" },
+          note: {
+            $regex: new RegExp(
+              `^Cash received on Bill #${refBillNo}$|\\(Bill #${refBillNo}\\)$`,
+              "i",
+            ),
+          },
+        },
+      ],
+    });
+
+    // Unlink any pre-existing online/bank/post-bill Received payments that were unselected from this bill
+    await Payment.updateMany(
+      {
+        userId,
+        ...bizScopeFilter(bizId),
+        type: "Received",
+        $or: [
+          { ownerBillId: bill._id },
+          { billedInBillNo: refBillNo, billedInBookNo: refBookNo },
+        ],
+        _id: { $nin: activePayIds },
+      },
+      {
+        $set: {
+          ownerBillId: null,
+          billedInBillNo: null,
+          billedInBookNo: null,
+          billSettlementStage: "",
+        },
+      },
+    );
+  }
+
+  if (billPaymentsUpdated) {
+    await OwnerBill.updateOne(
+      { _id: bill._id },
+      {
+        $set: {
+          paymentsReceived: incomingPayments,
+          postBillSettlements: incomingPost,
+        },
+      },
+    );
+  }
+
+  return { billPaymentsUpdated };
+}
+
 // 1. Get bills for owner / workspace + compute next defaults
 router.get("/", async (req, res) => {
   try {
@@ -681,11 +867,29 @@ router.get("/", async (req, res) => {
       filter.businessOwnerId = bizId;
     }
 
-    const bills = await OwnerBill.find(filter).sort({
-      bookNo: -1,
-      billNo: -1,
-      createdAt: -1,
-    });
+    const [bills, legacyPayments] = await Promise.all([
+      OwnerBill.find(filter)
+        .sort({
+          bookNo: -1,
+          billNo: -1,
+          createdAt: -1,
+        })
+        .lean(),
+      Payment.find({
+        userId,
+        ...(bizId ? { businessOwnerId: bizId } : {}),
+        $or: [
+          { isLegacySettled: true },
+          { billedInBillNo: { $in: ["legacy_settled", "historical"] } },
+        ],
+      })
+        .select("_id")
+        .lean()
+        .catch((legacyErr) => {
+          console.warn("Could not query legacy settled payments:", legacyErr.message);
+          return [];
+        }),
+    ]);
 
     // Compute next defaults for this workspace/owner
     const nextDefaults = {
@@ -739,9 +943,24 @@ router.get("/", async (req, res) => {
 
     if (finalizedBills.length > 0) {
       const latest = finalizedBills[0];
+      const latestPostSettled = toSafeNum(latest.totalPostBillSettled);
+      const latestIssued =
+        latest.issuedNetPayable != null
+          ? toSafeNum(latest.issuedNetPayable)
+          : Number(latest.grandTotalBaqaya || 0) + latestPostSettled;
       nextDefaults.lastSabqaBaqaya = Number(latest.grandTotalBaqaya || 0);
       nextDefaults.lastBillDate = latest.date || null;
       nextDefaults.lastBillId = String(latest._id);
+      nextDefaults.lastBillMeta = {
+        bookNo: Number(latest.bookNo || 1),
+        billNo: Number(latest.billNo || 1),
+        date: latest.date || null,
+        issuedNetPayable: latestIssued,
+        totalPostBillCash: toSafeNum(latest.totalPostBillCash),
+        totalPostBillClaims: toSafeNum(latest.totalPostBillClaims),
+        totalPostBillSettled: latestPostSettled,
+        grandTotalBaqaya: Number(latest.grandTotalBaqaya || 0),
+      };
       const anchorTimes = finalizedBills
         .map((b) => new Date(b.createdAt || b.date || 0).getTime())
         .filter((t) => Number.isFinite(t) && t > 0);
@@ -750,6 +969,7 @@ router.get("/", async (req, res) => {
         : null;
     } else {
       nextDefaults.firstBillCreatedAt = null;
+      nextDefaults.lastBillMeta = null;
     }
 
     // Collect all payment IDs that have already been settled in existing finalized bills or legacy history
@@ -759,21 +979,13 @@ router.get("/", async (req, res) => {
         const pid = String(p.paymentId || "").trim();
         if (pid && isValidObjectId(pid)) billedPaymentIds.add(pid);
       });
+      (b.postBillSettlements || []).forEach((s) => {
+        const pid = String(s.paymentId || "").trim();
+        if (pid && isValidObjectId(pid)) billedPaymentIds.add(pid);
+      });
     });
 
-    try {
-      const legacyPayments = await Payment.find({
-        userId,
-        ...(bizId ? { businessOwnerId: bizId } : {}),
-        $or: [
-          { isLegacySettled: true },
-          { billedInBillNo: { $in: ["legacy_settled", "historical"] } },
-        ],
-      }).select("_id");
-      legacyPayments.forEach((p) => billedPaymentIds.add(String(p._id)));
-    } catch (legacyErr) {
-      console.warn("Could not query legacy settled payments:", legacyErr.message);
-    }
+    legacyPayments.forEach((p) => billedPaymentIds.add(String(p._id)));
 
     nextDefaults.billedPaymentIds = Array.from(billedPaymentIds);
 
@@ -864,7 +1076,7 @@ router.get("/:id", async (req, res) => {
     if (bizId) {
       filter.businessOwnerId = bizId;
     }
-    const bill = await OwnerBill.findOne(filter);
+    const bill = await OwnerBill.findOne(filter).lean();
     if (!bill) {
       return res.status(404).json({ message: "Bill not found" });
     }
@@ -935,68 +1147,15 @@ router.post("/", async (req, res) => {
       console.warn("Could not mark lots as completed on bill save:", lotErr);
     }
 
-    // 2. Link picked payments to this bill, and auto-create owner cash rows for manual cash entries
+    // 2. Link picked payments & post-bill settlements, and auto-create owner cash rows for manual entries
     try {
-      const activePayments = saved.paymentsReceived || [];
-
-      for (let i = 0; i < activePayments.length; i++) {
-        const p = activePayments[i];
-        const pid = String(p.paymentId || "").trim();
-        if (pid && isValidObjectId(pid)) {
-          try {
-            await Payment.updateOne(
-              {
-                _id: new mongoose.Types.ObjectId(pid),
-                userId,
-                ...bizScopeFilter(bizId),
-              },
-              {
-                $set: {
-                  ownerBillId: saved._id,
-                  billedInBillNo: saved.billNo,
-                  billedInBookNo: saved.bookNo,
-                },
-              }
-            );
-          } catch (linkErr) {
-            console.warn("Could not link existing payment:", linkErr.message);
-          }
-        } else if (Number(p.amount || 0) > 0) {
-          try {
-            const newPayment = await Payment.create({
-              userId,
-              businessOwnerId: bizId,
-              type: "Received",
-              amount: Number(p.amount),
-              party: "Owner",
-              date:
-                toIsoDateString(p.date || saved.date) ||
-                toIsoDateString(new Date()),
-              note: p.note
-                ? `${p.note} (Bill #${saved.billNo})`
-                : `Cash received on Bill #${saved.billNo}`,
-              ownerBillId: saved._id,
-              billedInBillNo: saved.billNo,
-              billedInBookNo: saved.bookNo,
-              isBillManualCash: true,
-            });
-            p.paymentId = String(newPayment._id);
-            billPaymentsUpdated = true;
-          } catch (createPayErr) {
-            console.warn(
-              "Could not auto-create payment for bill manual cash:",
-              createPayErr.message
-            );
-          }
-        }
-      }
-
-      if (billPaymentsUpdated) {
-        await OwnerBill.updateOne(
-          { _id: saved._id },
-          { $set: { paymentsReceived: activePayments } }
-        );
-      }
+      const paySyncRes = await syncBillReceivedAndPostSettlementPayments({
+        bill: saved,
+        userId,
+        bizId,
+        unlinkRemoved: false,
+      });
+      billPaymentsUpdated = paySyncRes.billPaymentsUpdated;
     } catch (payErr) {
       console.warn("Could not link payments on bill save:", payErr.message);
     }
@@ -1104,51 +1263,28 @@ router.patch("/:id", async (req, res) => {
       return res.status(404).json({ message: "Bill not found" });
     }
 
-    // Merge incoming fields onto existing bill snapshot while stripping subdoc _id/id and carrying pre-bill metadata
     const prevObj = prevBill.toObject();
     const prevLotById = new Map(
       (prevObj.lots || [])
         .filter((l) => l?.lotId)
         .map((l) => [String(l.lotId), l]),
     );
-    const stripSubdocIds = (arr, fallbackMap = null) =>
-      (Array.isArray(arr) ? arr : []).map((entry) => {
-        const clean = { ...(entry || {}) };
-        delete clean._id;
-        delete clean.id;
-        if (fallbackMap && clean.lotId) {
-          const prevItem = fallbackMap.get(String(clean.lotId));
-          if (prevItem) {
-            if (clean.preBillRate == null && prevItem.preBillRate != null) {
-              clean.preBillRate = prevItem.preBillRate;
-            }
-            if (clean.preBillAmount == null && prevItem.preBillAmount != null) {
-              clean.preBillAmount = prevItem.preBillAmount;
-            }
-            if (clean.preBillStatus == null && prevItem.preBillStatus != null) {
-              clean.preBillStatus = prevItem.preBillStatus;
-            }
-            if (clean.preBillChildStatus == null && prevItem.preBillChildStatus != null) {
-              clean.preBillChildStatus = prevItem.preBillChildStatus;
-            }
-            if (clean.isRework === undefined && prevItem.isRework !== undefined) {
-              clean.isRework = prevItem.isRework;
-            }
-          }
-        }
-        return clean;
-      });
     const mergedRaw = {
       ...prevObj,
       ...req.body,
-      lots: stripSubdocIds(
+      lots: stripBillSubdocIds(
         Array.isArray(req.body.lots) ? req.body.lots : prevObj.lots,
         prevLotById,
       ),
-      paymentsReceived: stripSubdocIds(
+      paymentsReceived: stripBillSubdocIds(
         Array.isArray(req.body.paymentsReceived)
           ? req.body.paymentsReceived
           : prevObj.paymentsReceived,
+      ),
+      postBillSettlements: stripBillSubdocIds(
+        Array.isArray(req.body.postBillSettlements)
+          ? req.body.postBillSettlements
+          : prevObj.postBillSettlements,
       ),
     };
     const cleanBody = sanitizeBillPayload(mergedRaw);
@@ -1277,123 +1413,17 @@ router.patch("/:id", async (req, res) => {
       console.warn("Could not sync lots on bill patch:", patchLotErr.message);
     }
 
-    // 2. Sync Received payments safely
+    // 2. Sync Received payments & post-bill settlements safely
     let billPaymentsUpdated = false;
     try {
-      const incomingPayments = bill.paymentsReceived || [];
-      const activePayIds = [];
-
-      for (let i = 0; i < incomingPayments.length; i++) {
-        const p = incomingPayments[i];
-        const pid = String(p.paymentId || "").trim();
-        if (pid && isValidObjectId(pid)) {
-          const objId = new mongoose.Types.ObjectId(pid);
-          activePayIds.push(objId);
-
-          // Update amount/date/note ONLY if this payment was auto-created inside the bill modal
-          const existingPay = await Payment.findOne({
-            _id: objId,
-            userId,
-            ...bizScopeFilter(bill.businessOwnerId),
-          });
-          if (existingPay) {
-            existingPay.ownerBillId = bill._id;
-            existingPay.billedInBillNo = bill.billNo;
-            existingPay.billedInBookNo = bill.bookNo;
-            const looksLikeManualBillCash =
-              Boolean(existingPay.isBillManualCash) ||
-              /^Cash received on Bill #|\(Bill #\d+\)$/i.test(
-                String(existingPay.note || "").trim()
-              );
-            if (looksLikeManualBillCash) {
-              existingPay.amount = Number(p.amount || 0);
-              existingPay.date =
-                toIsoDateString(p.date || bill.date) || existingPay.date;
-              const cleanNote = String(p.note || "").trim();
-              const alreadyTagged = new RegExp(
-                `\\(Bill #${bill.billNo}\\)|Cash received on Bill #${bill.billNo}`,
-                "i"
-              ).test(cleanNote);
-              existingPay.note = cleanNote
-                ? alreadyTagged
-                  ? cleanNote
-                  : `${cleanNote} (Bill #${bill.billNo})`
-                : `Cash received on Bill #${bill.billNo}`;
-              existingPay.party = "Owner";
-            }
-            await existingPay.save();
-          }
-        } else if (Number(p.amount || 0) > 0) {
-          const newPayment = await Payment.create({
-            userId,
-            businessOwnerId: bill.businessOwnerId,
-            type: "Received",
-            amount: Number(p.amount),
-            party: "Owner",
-            date:
-              toIsoDateString(p.date || bill.date) ||
-              toIsoDateString(new Date()),
-            note: p.note
-              ? `${p.note} (Bill #${bill.billNo})`
-              : `Cash received on Bill #${bill.billNo}`,
-            ownerBillId: bill._id,
-            billedInBillNo: bill.billNo,
-            billedInBookNo: bill.bookNo,
-            isBillManualCash: true,
-          });
-          p.paymentId = String(newPayment._id);
-          activePayIds.push(newPayment._id);
-          billPaymentsUpdated = true;
-        }
-      }
-
-      // Delete ONLY auto-created manual cash Received payments that were removed from this bill
-      await Payment.deleteMany({
+      const paySyncRes = await syncBillReceivedAndPostSettlementPayments({
+        bill,
         userId,
-        ...bizScopeFilter(bill.businessOwnerId),
-        type: "Received",
-        ownerBillId: bill._id,
-        _id: { $nin: activePayIds },
-        $or: [
-          { isBillManualCash: true },
-          {
-            note: {
-              $regex: new RegExp(
-                `^Cash received on Bill #${prevBill.billNo}$|\\(Bill #${prevBill.billNo}\\)$`,
-                "i"
-              ),
-            },
-          },
-        ],
+        bizId: bill.businessOwnerId,
+        prevBill,
+        unlinkRemoved: true,
       });
-
-      // Unlink any pre-existing online/bank Received payments that were unselected from this bill
-      await Payment.updateMany(
-        {
-          userId,
-          ...bizScopeFilter(bill.businessOwnerId),
-          type: "Received",
-          $or: [
-            { ownerBillId: bill._id },
-            { billedInBillNo: prevBill.billNo, billedInBookNo: prevBill.bookNo },
-          ],
-          _id: { $nin: activePayIds },
-        },
-        {
-          $set: {
-            ownerBillId: null,
-            billedInBillNo: null,
-            billedInBookNo: null,
-          },
-        }
-      );
-
-      if (billPaymentsUpdated) {
-        await OwnerBill.updateOne(
-          { _id: bill._id },
-          { $set: { paymentsReceived: incomingPayments } }
-        );
-      }
+      billPaymentsUpdated = paySyncRes.billPaymentsUpdated;
     } catch (paySyncErr) {
       console.warn(
         "Could not sync payments on bill patch:",
@@ -1462,6 +1492,240 @@ router.patch("/:id", async (req, res) => {
     res.json(out);
   } catch (error) {
     return sendBillSaveError(res, error, "Error updating bill");
+  }
+});
+
+// 4b. Attach a post-bill cash payment (existing or new) or claim directly onto a finalized OwnerBill
+router.post("/:id/settlements", async (req, res) => {
+  try {
+    if (!requireAdminUser(req, res)) return;
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(400).json({ message: "Invalid bill id" });
+    }
+    const userId = getDataOwnerId(req.user);
+    const bizFilter = req.businessOwnerId
+      ? { businessOwnerId: req.businessOwnerId }
+      : {};
+
+    const prevBill = await OwnerBill.findOne({
+      _id: req.params.id,
+      userId,
+      ...bizFilter,
+    });
+    if (!prevBill) {
+      return res.status(404).json({ message: "Bill not found" });
+    }
+    if (prevBill.status === "draft") {
+      return res.status(400).json({
+        message: "Draft bill par post-bill settlement add nahi ho sakti. Pehle bill finalize karein.",
+      });
+    }
+
+    const kind =
+      String(req.body?.kind || "cash").trim().toLowerCase() === "claim"
+        ? "claim"
+        : "cash";
+    const incomingPaymentId = String(req.body?.paymentId || "").trim();
+    const rawDate = String(req.body?.date || "").trim();
+    const rawNote = String(req.body?.note || "").trim();
+    const rawAmount = toSafeNum(req.body?.amount);
+
+    let linkedOrCreatedPay = null;
+    let newEntry = null;
+
+    if (kind === "cash" && incomingPaymentId) {
+      if (!isValidObjectId(incomingPaymentId)) {
+        return res.status(400).json({ message: "Invalid paymentId" });
+      }
+      const payDoc = await Payment.findOne({
+        _id: incomingPaymentId,
+        userId,
+        ...bizScopeFilter(prevBill.businessOwnerId),
+      });
+      if (!payDoc) {
+        return res.status(404).json({ message: "Payment record not found" });
+      }
+      if (payDoc.type !== "Received") {
+        return res.status(400).json({
+          message: "Sirf Received payments hi Owner Bill par settle ho sakti hain.",
+        });
+      }
+      if (payDoc.isLegacySettled) {
+        return res.status(409).json({
+          message: "Yeh purani payment pehle se legacy settled mark hai.",
+        });
+      }
+      if (
+        (payDoc.ownerBillId &&
+          String(payDoc.ownerBillId) !== String(prevBill._id)) ||
+        (payDoc.billedInBillNo &&
+          payDoc.billedInBillNo !== "none" &&
+          String(payDoc.billedInBillNo) !== String(prevBill.billNo))
+      ) {
+        return res.status(409).json({
+          message: `Yeh payment pehle se Bill #${payDoc.billedInBillNo || ""} par settled hai.`,
+        });
+      }
+      const alreadyInBill = (prevBill.paymentsReceived || []).some(
+        (p) => String(p.paymentId || "").trim() === String(payDoc._id),
+      );
+      const alreadyPostBill = (prevBill.postBillSettlements || []).some(
+        (s) => String(s.paymentId || "").trim() === String(payDoc._id),
+      );
+      if (alreadyInBill || alreadyPostBill) {
+        return res.status(409).json({
+          message: `Yeh payment pehle se Bill #${prevBill.billNo} mein shamil hai.`,
+        });
+      }
+
+      payDoc.ownerBillId = prevBill._id;
+      payDoc.billedInBillNo = prevBill.billNo;
+      payDoc.billedInBookNo = prevBill.bookNo;
+      payDoc.billSettlementStage = "post_bill";
+      await payDoc.save();
+      linkedOrCreatedPay = payDoc;
+
+      newEntry = {
+        paymentId: String(payDoc._id),
+        date: toIsoDateString(payDoc.date) || prevBill.date,
+        amount: Math.max(0, toSafeNum(payDoc.amount)),
+        kind: "cash",
+        note:
+          String(payDoc.note || "").trim() ||
+          `Cash received on Bill #${prevBill.billNo}`,
+      };
+    } else if (kind === "cash") {
+      if (rawAmount <= 0) {
+        return res.status(400).json({ message: "Amount 0 se zyada hona chahiye" });
+      }
+      const entryDate =
+        toIsoDateString(rawDate || new Date()) || toIsoDateString(new Date());
+      const createdPay = await Payment.create({
+        userId,
+        businessOwnerId: prevBill.businessOwnerId,
+        type: "Received",
+        amount: rawAmount,
+        party: "Owner",
+        date: entryDate,
+        note: rawNote
+          ? `${rawNote} (Bill #${prevBill.billNo})`
+          : `Cash received on Bill #${prevBill.billNo}`,
+        ownerBillId: prevBill._id,
+        billedInBillNo: prevBill.billNo,
+        billedInBookNo: prevBill.bookNo,
+        isBillManualCash: true,
+        billSettlementStage: "post_bill",
+      });
+      linkedOrCreatedPay = createdPay;
+
+      newEntry = {
+        paymentId: String(createdPay._id),
+        date: entryDate,
+        amount: rawAmount,
+        kind: "cash",
+        note: rawNote || `Cash received on Bill #${prevBill.billNo}`,
+      };
+    } else {
+      if (rawAmount <= 0) {
+        return res.status(400).json({ message: "Claim amount 0 se zyada hona chahiye" });
+      }
+      const entryDate =
+        toIsoDateString(rawDate || new Date()) || toIsoDateString(new Date());
+      newEntry = {
+        paymentId: "",
+        date: entryDate,
+        amount: rawAmount,
+        kind: "claim",
+        note: rawNote || `Bill #${prevBill.billNo} Claim / Katoti`,
+      };
+    }
+
+    const prevObj = prevBill.toObject();
+    const prevLotById = new Map(
+      (prevObj.lots || [])
+        .filter((l) => l?.lotId)
+        .map((l) => [String(l.lotId), l]),
+    );
+    const mergedRaw = {
+      ...prevObj,
+      lots: stripBillSubdocIds(prevObj.lots, prevLotById),
+      unpaidPreviousBills: stripBillSubdocIds(prevObj.unpaidPreviousBills),
+      paymentsReceived: stripBillSubdocIds(prevObj.paymentsReceived),
+      deductions: stripBillSubdocIds(prevObj.deductions),
+      postBillSettlements: [
+        ...stripBillSubdocIds(prevObj.postBillSettlements),
+        newEntry,
+      ],
+    };
+    const cleanBody = sanitizeBillPayload(mergedRaw);
+
+    const updatedBill = await OwnerBill.findOneAndUpdate(
+      { _id: prevBill._id, userId },
+      {
+        $set: {
+          issuedNetPayable: cleanBody.issuedNetPayable,
+          postBillSettlements: cleanBody.postBillSettlements,
+          totalPostBillCash: cleanBody.totalPostBillCash,
+          totalPostBillClaims: cleanBody.totalPostBillClaims,
+          totalPostBillSettled: cleanBody.totalPostBillSettled,
+          grandTotalBaqaya: cleanBody.grandTotalBaqaya,
+        },
+      },
+      { new: true, runValidators: true },
+    );
+    if (!updatedBill) {
+      return res.status(404).json({ message: "Bill not found" });
+    }
+
+    try {
+      await upsertBillTallyPayment({
+        userId,
+        bizId: updatedBill.businessOwnerId,
+        bill: updatedBill,
+        prevBill,
+      });
+    } catch (tallyErr) {
+      console.warn(
+        "Could not update tally on post-bill settlement:",
+        tallyErr.message,
+      );
+    }
+
+    let cascadedBillNos = [];
+    try {
+      cascadedBillNos = await cascadeChainedSubsequentBills({
+        userId,
+        bizId: updatedBill.businessOwnerId,
+        startAfterBookNo: updatedBill.bookNo,
+        startAfterBillNo: updatedBill.billNo,
+        oldChainTailGrand: prevBill.grandTotalBaqaya,
+        newChainTailGrand: updatedBill.grandTotalBaqaya,
+      });
+    } catch (cascadeErr) {
+      console.warn(
+        "Could not cascade subsequent bills after settlement:",
+        cascadeErr.message,
+      );
+    }
+
+    emitOrgChange(req, "payment", {
+      action: "payment_recorded",
+      linkPath: "/payments",
+      adminOnly: true,
+    });
+    emitOrgChange(req, "owner_bill", {
+      billId: String(updatedBill._id),
+      action: "owner_bill_updated",
+      adminOnly: true,
+    });
+
+    res.json({
+      bill: normalize(updatedBill),
+      payment: linkedOrCreatedPay ? normalize(linkedOrCreatedPay) : null,
+      cascadedBillNos,
+    });
+  } catch (error) {
+    return sendBillSaveError(res, error, "Error settling against bill");
   }
 });
 

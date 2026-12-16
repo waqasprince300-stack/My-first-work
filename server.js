@@ -98,39 +98,46 @@ const io = socketIO(server, {
 app.use(compression());
 
 // ✅ CORS Middleware (IMPORTANT)
-app.use(
-  cors({
-    origin: function (origin, callback) {
-      // allow requests without origin (Postman, mobile apps)
-      if (!origin) return callback(null, true);
+const corsOptions = {
+  origin: function (origin, callback) {
+    // allow requests without origin (Postman, mobile apps)
+    if (!origin) return callback(null, true);
 
-      if (allowedOrigins.includes(origin)) {
+    if (allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+
+    if (process.env.NODE_ENV !== "production") {
+      if (/^https?:\/\/localhost:\d+$/.test(origin)) {
         return callback(null, true);
       }
+    }
 
-      if (process.env.NODE_ENV !== "production") {
-        if (/^https?:\/\/localhost:\d+$/.test(origin)) {
-          return callback(null, true);
-        }
-      }
-
-      console.warn("Blocked by CORS:", origin);
-      return callback(new Error("Not allowed by CORS"));
-    },
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    credentials: true,
-  }),
-);
+    console.warn("Blocked by CORS:", origin);
+    return callback(new Error("Not allowed by CORS"));
+  },
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  credentials: true,
+  maxAge: 86400,
+};
+app.use(cors(corsOptions));
 
 // ✅ Handle preflight requests
-app.options("*", cors());
+app.options("*", cors(corsOptions));
 
-/** Party ledger receipts and Personal Khata are stored as base64 in JSON; default 100kb limit causes HTTP 413. */
-app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || "50mb" }));
+/** Party ledger receipts, payments, and Personal Khata store compressed base64/voice in JSON; scope higher limit to upload paths. */
+const uploadJsonLimit = process.env.JSON_BODY_LIMIT || "25mb";
+const defaultJsonLimit = process.env.DEFAULT_JSON_BODY_LIMIT || "5mb";
+app.use(
+  ["/api/partyEdits", "/api/payments", "/api/partyLedger", "/api/personal-khata"],
+  express.json({ limit: uploadJsonLimit }),
+  express.urlencoded({ extended: true, limit: uploadJsonLimit }),
+);
+app.use(express.json({ limit: defaultJsonLimit }));
 app.use(
   express.urlencoded({
     extended: true,
-    limit: process.env.JSON_BODY_LIMIT || "50mb",
+    limit: defaultJsonLimit,
   }),
 );
 
@@ -404,18 +411,18 @@ startServer().catch((err) => {
 });
 
 // ✅ Graceful shutdown
-process.on("SIGTERM", () => {
-  console.log("SIGTERM signal received: closing HTTP server");
+const shutdownGracefully = (signal) => {
+  console.log(`${signal} received: closing HTTP server`);
   server.close(() => {
-    console.log("HTTP server closed");
-    process.exit(0);
+    mongoose.connection
+      .close(false)
+      .catch(() => {})
+      .finally(() => {
+        console.log("HTTP server closed");
+        process.exit(0);
+      });
   });
-});
+};
 
-process.on("SIGINT", () => {
-  console.log("SIGINT received: closing HTTP server");
-  server.close(() => {
-    console.log("HTTP server closed");
-    process.exit(0);
-  });
-});
+process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
+process.on("SIGINT", () => shutdownGracefully("SIGINT"));

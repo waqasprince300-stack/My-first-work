@@ -43,5 +43,12 @@ const businessOwnerSchema = new mongoose.Schema(
 );
 
 businessOwnerSchema.index({ userId: 1, name: 1 }, { unique: true });
+businessOwnerSchema.index({
+  userId: 1,
+  deletedAt: 1,
+  status: 1,
+  isDefault: -1,
+  createdAt: 1,
+});
 
 module.exports = mongoose.model("BusinessOwner", businessOwnerSchema);

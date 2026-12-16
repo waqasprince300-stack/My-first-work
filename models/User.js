@@ -21,7 +21,6 @@ const userSchema = new mongoose.Schema(
       trim: true,
       sparse: true,
       unique: true,
-      index: true,
     },
     password: {
       type: String,
@@ -207,5 +206,14 @@ userSchema.methods.toJSON = function toJSON() {
   delete user.knownDevices;
   return user;
 };
+
+userSchema.index({ role: 1, createdAt: -1 });
+userSchema.index({ role: 1, status: 1 });
+userSchema.index({ ownerId: 1, role: 1, status: 1, partyId: 1 });
+userSchema.index({ approvedBy: 1, role: 1, status: 1, partyId: 1 });
+userSchema.index({ pendingForAdminId: 1, status: 1, role: 1, createdAt: -1 });
+userSchema.index({ ownerId: 1, createdAt: -1 });
+userSchema.index({ "pushSubscriptions.endpoint": 1 });
+userSchema.index({ passwordResetToken: 1 }, { sparse: true });
 
 module.exports = mongoose.model("User", userSchema);

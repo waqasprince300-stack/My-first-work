@@ -16,7 +16,15 @@ const { parsePaginationQuery, paginatedJson } = require("../utils/pagination");
 const router = express.Router();
 router.param("id", validateObjectIdParam);
 
-const normalizeUser = (user) => user.toJSON();
+const normalizeUser = (user) => {
+  const obj = typeof user?.toJSON === "function" ? user.toJSON() : { ...user };
+  delete obj.password;
+  delete obj.passwordResetToken;
+  delete obj.passwordResetExpires;
+  delete obj.knownDevices;
+  delete obj.pushSubscriptions;
+  return obj;
+};
 
 
 const findAdminParty = async (adminId, partyId) => {
@@ -51,7 +59,8 @@ router.get("/", async (req, res) => {
         User.find(filter)
           .sort(sort)
           .skip(pagination.skip)
-          .limit(pagination.limit),
+          .limit(pagination.limit)
+          .lean(),
         User.countDocuments(filter),
       ]);
       return paginatedJson(
@@ -63,7 +72,7 @@ router.get("/", async (req, res) => {
       );
     }
 
-    const users = await User.find(filter).sort(sort);
+    const users = await User.find(filter).sort(sort).lean();
     res.json(users.map(normalizeUser));
   } catch (error) {
     res
@@ -84,7 +93,9 @@ router.get("/pending-parties", async (req, res) => {
       status: "pending",
       role: "party",
       pendingForAdminId: req.user._id,
-    }).sort({ createdAt: -1 });
+    })
+      .sort({ createdAt: -1 })
+      .lean();
     res.json(users.map(normalizeUser));
   } catch (error) {
     res
@@ -108,7 +119,9 @@ router.get("/pending", async (req, res) => {
       status: "pending",
       role: "party",
       pendingForAdminId: req.user._id,
-    }).sort({ createdAt: -1 });
+    })
+      .sort({ createdAt: -1 })
+      .lean();
     res.json(users.map(normalizeUser));
   } catch (error) {
     res

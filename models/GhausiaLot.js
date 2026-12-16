@@ -245,6 +245,16 @@ ghausiaLotSchema.index({
   status: 1,
   receivedDate: -1,
 });
+ghausiaLotSchema.index({ userId: 1, partyId: 1, receivedDate: -1 });
+ghausiaLotSchema.index({ userId: 1, partyId: 1, createdAt: -1 });
+ghausiaLotSchema.index({ userId: 1, businessOwnerId: 1, ownerBillId: 1 });
+ghausiaLotSchema.index({ userId: 1, linkedLotId: 1 });
+ghausiaLotSchema.index({
+  userId: 1,
+  businessOwnerId: 1,
+  partyId: 1,
+  receivedDate: -1,
+});
 
 module.exports = mongoose.model("GhausiaLot", ghausiaLotSchema);
 

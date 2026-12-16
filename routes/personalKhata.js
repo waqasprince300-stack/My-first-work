@@ -1,7 +1,5 @@
 const express = require("express");
 const PersonalKhata = require("../models/PersonalKhata");
-const authenticate = require("../middleware/auth");
-const { requireApproved } = require("../middleware/auth");
 const { emitOrgChange } = require("../utils/realtime");
 
 const router = express.Router();
@@ -95,11 +93,11 @@ const toResponse = (doc) => ({
   updatedAt: doc.updatedAt,
 });
 
-router.get("/", authenticate, requireApproved, async (req, res) => {
+router.get("/", async (req, res) => {
   try {
     // Every approved account (admin, party, personal_khata) gets its own
     // server-synced Personal Khata, keyed by user id.
-    let doc = await PersonalKhata.findOne({ userId: req.user._id });
+    let doc = await PersonalKhata.findOne({ userId: req.user._id }).lean();
 
     if (!doc) {
       const initial = defaultKhataState();
@@ -117,7 +115,7 @@ router.get("/", authenticate, requireApproved, async (req, res) => {
   }
 });
 
-router.put("/", authenticate, requireApproved, async (req, res) => {
+router.put("/", async (req, res) => {
   try {
     const payload = sanitizeKhataPayload(req.body);
     console.log(`[Personal Khata] Saving for user ${req.user._id} | Businesses: ${payload.businesses.length} | Contacts: ${payload.contacts.length} | Entries: ${payload.entries.length}`);

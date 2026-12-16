@@ -22,6 +22,7 @@ const {
   stripPrivatePaymentFieldsForParty,
 } = require("../utils/access");
 const { resolvePartyEditsMediaMeta } = require("../utils/partyEditMeta");
+const { resolvePaymentReceiptFlags } = require("../utils/paymentMeta");
 
 const mapPayment = (doc) => ({ ...doc, id: String(doc._id) });
 const mapOwner = (doc) => ({ ...doc, id: String(doc._id) });
@@ -138,12 +139,6 @@ function attachOwnerNames(lots, ownerNameMap) {
   });
 }
 
-async function fetchGhausiaLots(req, opts, ownerNameMap) {
-  const filter = ghausiaLotsFilter(req, opts);
-  const lots = await GhausiaLot.find(filter).sort({ receivedDate: -1 }).lean();
-  return attachOwnerNames(lots, ownerNameMap);
-}
-
 async function fetchPayments(req, opts) {
   const filter = paymentsFilter(req, opts);
   // Slip images are excluded here (loaded lazily via GET /payments/:id); hasReceipt flags presence.
@@ -151,17 +146,7 @@ async function fetchPayments(req, opts) {
     .select("-receipt")
     .sort({ createdAt: -1 })
     .lean();
-  const missingFlag = rows.filter((d) => d.hasReceipt !== true);
-  let slipIds = new Set();
-  if (missingFlag.length) {
-    const withSlip = await Payment.find({
-      _id: { $in: missingFlag.map((d) => d._id) },
-      receipt: { $exists: true, $nin: ["", null] },
-    })
-      .select("_id")
-      .lean();
-    slipIds = new Set(withSlip.map((d) => String(d._id)));
-  }
+  const slipIds = await resolvePaymentReceiptFlags(rows);
   return rows.map((doc) => ({
     ...mapPayment(doc),
     hasReceipt: doc.hasReceipt === true || slipIds.has(String(doc._id)),
@@ -203,33 +188,31 @@ router.get("/", async (req, res) => {
     res.set("Cache-Control", "no-store");
 
     const receiptSelect = includeReceipts
-      ? ""
+      ? "-lotImages -partyVoiceNote -adminVoiceNote"
       : "-receipt -lotImages -partyVoiceNote -adminVoiceNote";
 
     if (isTenantAdmin(req.user)) {
       const userId = getDataOwnerId(req.user);
-      const businessOwners = await BusinessOwner.find({
+      const ownersPromise = BusinessOwner.find({
         userId,
         status: "active",
         deletedAt: null,
       })
         .sort({ isDefault: -1, createdAt: 1 })
         .lean();
-      const ownerNameMap = new Map(
-        businessOwners.map((owner) => [String(owner._id), owner.name]),
-      );
 
       // When scopeOnly=workspace, skip the 3 expensive reporting (scope=all) queries.
       // The client already has reporting data cached and will refresh it in the background.
       if (isWorkspaceScopedOnly) {
-        const [parties, ghausiaLots, payments, partyEdits] =
+        const [businessOwners, parties, rawLots, payments, partyEdits] =
           await Promise.all([
+            ownersPromise,
             Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
-            fetchGhausiaLots(
-              req,
-              { scopeAll: false, partyScopeAll: false },
-              ownerNameMap,
-            ),
+            GhausiaLot.find(
+              ghausiaLotsFilter(req, { scopeAll: false, partyScopeAll: false }),
+            )
+              .sort({ receivedDate: -1 })
+              .lean(),
             fetchPayments(req, { scopeAll: false, partyScopeAll: false }),
             fetchPartyEdits(
               req,
@@ -238,10 +221,14 @@ router.get("/", async (req, res) => {
             ),
           ]);
 
+        const ownerNameMap = new Map(
+          businessOwners.map((owner) => [String(owner._id), owner.name]),
+        );
+
         return res.json({
           businessOwners: businessOwners.map(mapOwner),
           parties,
-          ghausiaLots,
+          ghausiaLots: attachOwnerNames(rawLots, ownerNameMap),
           payments,
           partyEdits,
         });
@@ -249,30 +236,41 @@ router.get("/", async (req, res) => {
 
       // Single superset payload (both ?minimal=1 and full calls): client derives active workspace
       // slices in memory, avoiding duplicate single-workspace + all-workspace MongoDB queries.
-      const [parties, reportingLots, reportingPayments, reportingPartyEdits, reportingOwnerBills] =
-        await Promise.all([
-          Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
-          fetchGhausiaLots(
-            req,
-            { scopeAll: true, partyScopeAll: false },
-            ownerNameMap,
-          ),
-          fetchPayments(req, { scopeAll: true, partyScopeAll: false }),
-          fetchPartyEdits(
-            req,
-            { scopeAll: true, partyScopeAll: false },
-            receiptSelect,
-          ),
-          OwnerBill.find({ userId })
-            .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
-            .lean(),
-        ]);
+      const [
+        businessOwners,
+        parties,
+        rawReportingLots,
+        reportingPayments,
+        reportingPartyEdits,
+        reportingOwnerBills,
+      ] = await Promise.all([
+        ownersPromise,
+        Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
+        GhausiaLot.find(
+          ghausiaLotsFilter(req, { scopeAll: true, partyScopeAll: false }),
+        )
+          .sort({ receivedDate: -1 })
+          .lean(),
+        fetchPayments(req, { scopeAll: true, partyScopeAll: false }),
+        fetchPartyEdits(
+          req,
+          { scopeAll: true, partyScopeAll: false },
+          receiptSelect,
+        ),
+        OwnerBill.find({ userId })
+          .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
+          .lean(),
+      ]);
+
+      const ownerNameMap = new Map(
+        businessOwners.map((owner) => [String(owner._id), owner.name]),
+      );
 
       return res.json({
         businessOwners: businessOwners.map(mapOwner),
         parties,
         reporting: {
-          lots: reportingLots,
+          lots: attachOwnerNames(rawReportingLots, ownerNameMap),
           payments: reportingPayments,
           partyEdits: reportingPartyEdits,
           ownerBills: reportingOwnerBills.map(mapOwnerBill),
@@ -297,16 +295,20 @@ router.get("/", async (req, res) => {
             .lean()
         : Promise.resolve([]);
 
-      const [crossLotIds, tenantOwners, rawParties] =
+      const [crossLotsRaw, tenantOwners, rawParties, partyCrossPayments] =
         await Promise.all([
-          partyAllowedLotIds(req, true),
+          GhausiaLot.find(getPartyAllBusinessLotsFilter(req.user))
+            .sort({ receivedDate: -1 })
+            .lean(),
           BusinessOwner.find({
             userId: getDataOwnerId(req.user),
             deletedAt: null,
           }).lean(),
           partyDocPromise,
+          fetchPayments(req, { scopeAll: false, partyScopeAll: true }),
         ]);
 
+      const crossLotIds = crossLotsRaw.map((l) => String(l._id));
       const primaryPartyDoc = rawParties[0] || null;
       const parties = rawParties.map(sanitizePartyForParty);
       const ownerNameMap = new Map(
@@ -316,21 +318,13 @@ router.get("/", async (req, res) => {
         ]),
       );
 
-      const [partyCrossLots, partyCrossPayments, partyCrossPartyEdits] =
-        await Promise.all([
-          fetchGhausiaLots(
-            req,
-            { scopeAll: false, partyScopeAll: true },
-            ownerNameMap,
-          ),
-          fetchPayments(req, { scopeAll: false, partyScopeAll: true }),
-          fetchPartyEdits(
-            req,
-            { scopeAll: false, partyScopeAll: true },
-            receiptSelect,
-            crossLotIds,
-          ),
-        ]);
+      const partyCrossLots = attachOwnerNames(crossLotsRaw, ownerNameMap);
+      const partyCrossPartyEdits = await fetchPartyEdits(
+        req,
+        { scopeAll: false, partyScopeAll: true },
+        receiptSelect,
+        crossLotIds,
+      );
 
       const safeCrossLots = partyCrossLots.map(stripPrivateLotFieldsForParty);
       const safeCrossPayments = partyCrossPayments.map(

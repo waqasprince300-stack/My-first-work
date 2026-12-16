@@ -18,10 +18,14 @@ const {
 const { parsePaginationQuery, paginatedJson } = require("../utils/pagination");
 const { emitOrgChange } = require("../utils/realtime");
 const { notifyPaymentRecorded, notifyPaymentUpdated, notifyPaymentDeleted } = require("../utils/lotNotifications");
+const { resolvePaymentReceiptFlags } = require("../utils/paymentMeta");
 
 router.param("id", validateObjectIdParam);
 
-const normalize = (doc) => ({ ...doc.toObject(), id: doc._id.toString() });
+const normalize = (doc) => {
+  const o = typeof doc?.toObject === "function" ? doc.toObject() : doc;
+  return { ...o, id: String(o._id) };
+};
 const stripOwnership = ({
   userId: _userId,
   businessOwnerId: _businessOwnerId,
@@ -113,7 +117,10 @@ const findBlockingOwnerBillForPayment = async (paymentDoc, userId) => {
   const byRef = await OwnerBill.findOne({
     userId,
     status: { $ne: "draft" },
-    "paymentsReceived.paymentId": String(paymentDoc._id),
+    $or: [
+      { "paymentsReceived.paymentId": String(paymentDoc._id) },
+      { "postBillSettlements.paymentId": String(paymentDoc._id) },
+    ],
   })
     .select("_id bookNo billNo")
     .lean();
@@ -150,6 +157,9 @@ const paymentBillLockMessage = (paymentDoc, bill, verb = "delete") => {
     String(paymentDoc.party || "").trim().toLowerCase() === "owner";
   if (isOwnerPaid) {
     return `Cannot ${verb}: this lot bill entry belongs to ${billLabel}. Edit or delete that bill instead.`;
+  }
+  if (paymentDoc.billSettlementStage === "post_bill") {
+    return `Cannot ${verb}: this payment is settled as post-bill cash on ${billLabel}. Remove/unlink it from that bill's Post-Bill Settlement section first.`;
   }
   return `Cannot ${verb}: this payment is settled in ${billLabel}. Unselect it from that bill first.`;
 };
@@ -214,17 +224,7 @@ router.get("/", async (req, res) => {
           .lean(),
         Payment.countDocuments(filter),
       ]);
-      const missingFlag = rows.filter((d) => d.hasReceipt !== true);
-      let slipIds = new Set();
-      if (missingFlag.length) {
-        const withSlip = await Payment.find({
-          _id: { $in: missingFlag.map((d) => d._id) },
-          receipt: { $exists: true, $nin: ["", null] },
-        })
-          .select("_id")
-          .lean();
-        slipIds = new Set(withSlip.map((d) => String(d._id)));
-      }
+      const slipIds = await resolvePaymentReceiptFlags(rows);
       return paginatedJson(
         res,
         rows.map((doc) => {
@@ -245,17 +245,7 @@ router.get("/", async (req, res) => {
       .select(listSelect)
       .sort(sort)
       .lean();
-    const missingFlag = payments.filter((d) => d.hasReceipt !== true);
-    let slipIds = new Set();
-    if (missingFlag.length) {
-      const withSlip = await Payment.find({
-        _id: { $in: missingFlag.map((d) => d._id) },
-        receipt: { $exists: true, $nin: ["", null] },
-      })
-        .select("_id")
-        .lean();
-      slipIds = new Set(withSlip.map((d) => String(d._id)));
-    }
+    const slipIds = await resolvePaymentReceiptFlags(payments);
     res.json(
       payments.map((doc) => {
         const item = {
@@ -289,10 +279,11 @@ router.get("/:id", async (req, res) => {
           ...getOwnerFilter(req),
           ...getBusinessOwnerFilter(req),
         };
-    const payment = await Payment.findOne(filter);
+    const payment = await Payment.findOne(filter).lean();
     if (!payment) {
       return res.status(404).json({ message: "Payment not found" });
     }
+    res.set("Cache-Control", "private, no-cache");
     const payload = normalize(payment);
     res.json(
       isParty(req.user) ? stripPrivatePaymentFieldsForParty(payload) : payload,

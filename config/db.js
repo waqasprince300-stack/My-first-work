@@ -25,7 +25,9 @@ const connectOpts = () =>
     socketTimeoutMS: Number(process.env.MONGO_SOCKET_TIMEOUT_MS) || 45_000,
     connectTimeoutMS: Number(process.env.MONGO_CONNECT_TIMEOUT_MS) || 15_000,
     maxPoolSize: Number(process.env.MONGO_MAX_POOL_SIZE) || 10,
-    minPoolSize: Number(process.env.MONGO_MIN_POOL_SIZE) || 0,
+    minPoolSize: Number(process.env.MONGO_MIN_POOL_SIZE) || 2,
+    maxIdleTimeMS: Number(process.env.MONGO_MAX_IDLE_TIME_MS) || 60_000,
+    compressors: ["zlib"],
     waitQueueTimeoutMS:
       Number(process.env.MONGO_WAIT_QUEUE_TIMEOUT_MS) || 15_000,
     // Keep monitoring softer on flaky networks so one blip does not thrash the pool.

@@ -26,9 +26,11 @@ router.get("/", async (req, res) => {
     const designs = await SavedDesign.find({
       userId: getDataOwnerId(req.user),
       businessOwnerId: req.businessOwnerId,
-    }).sort({ createdAt: -1 });
+    })
+      .sort({ createdAt: -1 })
+      .lean();
     const normalized = designs.map((d) => ({
-      ...d.toObject(),
+      ...d,
       id: d._id.toString(),
     }));
     res.json(normalized);
@@ -47,11 +49,11 @@ router.get("/:id", async (req, res) => {
       _id: req.params.id,
       userId: getDataOwnerId(req.user),
       businessOwnerId: req.businessOwnerId,
-    });
+    }).lean();
     if (!design) {
       return res.status(404).json({ message: "Saved design not found" });
     }
-    res.json({ ...design.toObject(), id: design._id.toString() });
+    res.json({ ...design, id: design._id.toString() });
   } catch (error) {
     res
       .status(500)

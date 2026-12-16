@@ -7,34 +7,8 @@ const LOOKBACK_DAYS = 90;
  * Calculate performance metrics and generate Roman Urdu motivational
  * messages for a single party (identified by partyId + ownerId).
  */
-async function calculatePartyMotivation({ partyId, partyName, ownerId, isAdminView = false }) {
-  const since = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
-  const now = new Date();
-
-  const lotFilter = getPartyAllBusinessLotsFilter({
-    role: "party",
-    ownerId,
-    _id: ownerId,
-    partyId: String(partyId || "").trim(),
-    partyName: String(partyName || "").trim(),
-  });
-  if (lotFilter._id && lotFilter._id.$in && lotFilter._id.$in.length === 0) {
-    return { messages: [], stats: {} };
-  }
-
-  const lots = await GhausiaLot.find({
-    ...lotFilter,
-    createdAt: { $gte: since },
-  })
-    .select(
-      isAdminView
-        ? "status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt billAmount"
-        : "status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt",
-    )
-    .sort({ createdAt: -1 })
-    .lean();
-
-  if (!lots.length) {
+function computePartyMotivationFromLots({ lots, now = new Date(), isAdminView = false }) {
+  if (!lots || !lots.length) {
     return {
       messages: [
         {
@@ -301,28 +275,108 @@ async function calculatePartyMotivation({ partyId, partyName, ownerId, isAdminVi
 }
 
 /**
+ * Calculate performance metrics and generate Roman Urdu motivational
+ * messages for a single party (identified by partyId + ownerId).
+ */
+async function calculatePartyMotivation({ partyId, partyName, ownerId, isAdminView = false }) {
+  const since = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+  const now = new Date();
+
+  const lotFilter = getPartyAllBusinessLotsFilter({
+    role: "party",
+    ownerId,
+    _id: ownerId,
+    partyId: String(partyId || "").trim(),
+    partyName: String(partyName || "").trim(),
+  });
+  if (lotFilter._id && lotFilter._id.$in && lotFilter._id.$in.length === 0) {
+    return { messages: [], stats: {} };
+  }
+
+  const lots = await GhausiaLot.find({
+    ...lotFilter,
+    createdAt: { $gte: since },
+  })
+    .select(
+      isAdminView
+        ? "status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt billAmount"
+        : "status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt",
+    )
+    .sort({ createdAt: -1 })
+    .lean();
+
+  return computePartyMotivationFromLots({ lots, now, isAdminView });
+}
+
+/**
  * Calculate motivation for ALL parties of an org (for admin dashboard).
- * Returns an array of { partyId, partyName, messages, stats }.
+ * Runs 1 batched GhausiaLot query instead of N per-party queries.
  */
 async function calculateAllPartiesMotivation({ ownerId, parties }) {
   if (!parties || !parties.length) return [];
 
-  const results = await Promise.all(
-    parties.map(async (p) => {
-      const { messages, stats } = await calculatePartyMotivation({
-        partyId: String(p._id || p.id || ""),
-        partyName: p.name,
-        ownerId,
-        isAdminView: true,
-      });
-      return {
-        partyId: String(p._id || p.id || ""),
-        partyName: p.name || "Unknown",
-        messages,
-        stats,
-      };
-    })
-  );
+  const since = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+  const now = new Date();
+  const allLots = await GhausiaLot.find({
+    userId: ownerId,
+    createdAt: { $gte: since },
+  })
+    .select("partyId partyName status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt billAmount")
+    .sort({ createdAt: -1 })
+    .lean();
+
+  const lotsByPartyId = new Map();
+  const unlinkedLotsByName = new Map();
+
+  for (const lot of allLots) {
+    const pid = String(lot?.partyId || "").trim();
+    if (pid) {
+      let bucket = lotsByPartyId.get(pid);
+      if (!bucket) {
+        bucket = [];
+        lotsByPartyId.set(pid, bucket);
+      }
+      bucket.push(lot);
+    } else {
+      const pname = String(lot?.partyName || "").trim().toLowerCase();
+      if (pname && pname !== "owner") {
+        let bucket = unlinkedLotsByName.get(pname);
+        if (!bucket) {
+          bucket = [];
+          unlinkedLotsByName.set(pname, bucket);
+        }
+        bucket.push(lot);
+      }
+    }
+  }
+
+  const results = parties.map((p) => {
+    const pid = String(p._id || p.id || "").trim();
+    const pname = String(p.name || "").trim().toLowerCase();
+    const byId = pid ? lotsByPartyId.get(pid) || [] : [];
+    const byLegacyName = pname && pname !== "owner" ? unlinkedLotsByName.get(pname) || [] : [];
+
+    let partyLots;
+    if (!pid && !byLegacyName.length) {
+      partyLots = [];
+    } else if (byId.length && byLegacyName.length) {
+      partyLots = [...byId, ...byLegacyName];
+    } else {
+      partyLots = byId.length ? byId : byLegacyName;
+    }
+
+    const { messages, stats } =
+      !pid && (!pname || pname === "owner")
+        ? { messages: [], stats: {} }
+        : computePartyMotivationFromLots({ lots: partyLots, now, isAdminView: true });
+
+    return {
+      partyId: pid,
+      partyName: p.name || "Unknown",
+      messages,
+      stats,
+    };
+  });
 
   // Filter out parties with 0 lots (no data)
   return results.filter((r) => r.stats.totalLots > 0 || r.messages.length > 0);

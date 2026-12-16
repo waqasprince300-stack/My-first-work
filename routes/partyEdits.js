@@ -418,7 +418,9 @@ router.get("/lot/:lotId", async (req, res) => {
     if (isParty(req.user)) {
       const lot = await GhausiaLot.findOne(
         getPartyAccessibleLotFilter(req.user, { _id: lotIdStr }),
-      );
+      )
+        .select("businessOwnerId")
+        .lean();
       if (!lot) {
         return res
           .status(404)
@@ -493,19 +495,26 @@ router.get("/lot/:lotId", async (req, res) => {
         typeof row.adminVoiceNote === "string" &&
         row.adminVoiceNote.trim() !== "";
     } else {
+      const needPvCheck = typeof row.hasPartyVoiceNote !== "boolean";
+      const needAvCheck = typeof row.hasAdminVoiceNote !== "boolean";
       const [pv, av] = await Promise.all([
-        PartyEdit.exists({
-          _id: row._id,
-          partyVoiceNote: { $exists: true, $nin: ["", null] },
-        }),
-        PartyEdit.exists({
-          _id: row._id,
-          adminVoiceNote: { $exists: true, $nin: ["", null] },
-        }),
+        needPvCheck
+          ? PartyEdit.exists({
+              _id: row._id,
+              partyVoiceNote: { $exists: true, $nin: ["", null] },
+            })
+          : Promise.resolve(row.hasPartyVoiceNote),
+        needAvCheck
+          ? PartyEdit.exists({
+              _id: row._id,
+              adminVoiceNote: { $exists: true, $nin: ["", null] },
+            })
+          : Promise.resolve(row.hasAdminVoiceNote),
       ]);
       hasPartyVoiceNote = Boolean(pv);
       hasAdminVoiceNote = Boolean(av);
     }
+    res.set("Cache-Control", "private, no-cache");
     const payloadOut = {
       ...row,
       id: String(row._id),
@@ -547,11 +556,11 @@ router.get("/:id", async (req, res) => {
       ...getOwnerFilter(req),
       ...(isParty(req.user) || isTenantAdmin(req.user) ? {} : getBusinessOwnerFilter(req)),
       ...(allowedLotIds !== null ? { lotId: { $in: allowedLotIds } } : {}),
-    });
+    }).lean();
     if (!partyEdit) {
       return res.status(404).json({ message: "Party edit not found" });
     }
-    const obj = partyEdit.toObject();
+    const obj = partyEdit;
     const imgCount = Array.isArray(obj.lotImages) ? obj.lotImages.length : 0;
     res.json({
       ...serializePartyEditForUser(obj, req.user),

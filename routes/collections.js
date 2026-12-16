@@ -26,7 +26,9 @@ router.get("/", async (req, res) => {
     const collections = await Collection.find({
       userId: getDataOwnerId(req.user),
       businessOwnerId: req.businessOwnerId,
-    }).sort({ date: -1 });
+    })
+      .sort({ date: -1 })
+      .lean();
     res.json(collections);
   } catch (error) {
     res
@@ -43,7 +45,7 @@ router.get("/:id", async (req, res) => {
       _id: req.params.id,
       userId: getDataOwnerId(req.user),
       businessOwnerId: req.businessOwnerId,
-    });
+    }).lean();
     if (!collection) {
       return res.status(404).json({ message: "Collection not found" });
     }

@@ -101,13 +101,10 @@ const legacyMigrationDone = new Set();
 
 const ensureDefaultBusinessOwner = async (user) => {
   const userId = getDataOwnerId(user);
-  let owner = await BusinessOwner.findOne({ userId, isDefault: true, deletedAt: null }).lean();
-
-  if (!owner) {
-    owner = await BusinessOwner.findOne({ userId, deletedAt: null })
-      .sort({ createdAt: 1 })
-      .lean();
-  }
+  const owner = await BusinessOwner.findOne({ userId, deletedAt: null })
+    .sort({ isDefault: -1, createdAt: 1 })
+    .select("_id")
+    .lean();
 
   if (!owner) {
     return null;
@@ -221,7 +218,7 @@ const createBusinessOwnerResolver =
           userId,
           ...(allowArchived ? {} : { status: "active", deletedAt: null }),
         };
-        owner = await BusinessOwner.findOne(query).lean();
+        owner = await BusinessOwner.findOne(query).select("_id").lean();
         if (!owner) {
           return res.status(404).json({ message: "Business owner not found" });
         }

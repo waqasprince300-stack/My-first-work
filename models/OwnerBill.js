@@ -46,6 +46,17 @@ const billDeductionSchema = new mongoose.Schema(
   { _id: false },
 );
 
+const postBillSettlementSchema = new mongoose.Schema(
+  {
+    paymentId: { type: String, default: "" },
+    date: { type: String, default: "" },
+    amount: { type: Number, default: 0 },
+    kind: { type: String, enum: ["cash", "claim"], default: "cash" },
+    note: { type: String, default: "" },
+  },
+  { _id: false },
+);
+
 const ownerBillSchema = new mongoose.Schema(
   {
     userId: {
@@ -115,7 +126,29 @@ const ownerBillSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
-    // Final Grand Total Baqaya remaining
+    // Original Issued Net Payable before any post-bill cash/claim settlements
+    issuedNetPayable: {
+      type: Number,
+      default: null,
+    },
+    // Post-bill settlements (cash/claims applied directly against this finalized bill)
+    postBillSettlements: {
+      type: [postBillSettlementSchema],
+      default: [],
+    },
+    totalPostBillCash: {
+      type: Number,
+      default: 0,
+    },
+    totalPostBillClaims: {
+      type: Number,
+      default: 0,
+    },
+    totalPostBillSettled: {
+      type: Number,
+      default: 0,
+    },
+    // Final Closing Grand Total Baqaya carried forward to the next bill
     grandTotalBaqaya: {
       type: Number,
       required: true,
@@ -140,5 +173,9 @@ ownerBillSchema.index(
   { userId: 1, businessOwnerId: 1, bookNo: 1, billNo: 1 },
   { unique: true }
 );
+ownerBillSchema.index({ userId: 1, "lots.lotId": 1 });
+ownerBillSchema.index({ userId: 1, "paymentsReceived.paymentId": 1 });
+ownerBillSchema.index({ userId: 1, "postBillSettlements.paymentId": 1 });
+ownerBillSchema.index({ userId: 1, bookNo: -1, billNo: -1, createdAt: -1 });
 
 module.exports = mongoose.model("OwnerBill", ownerBillSchema);

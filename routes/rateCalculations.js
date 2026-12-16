@@ -26,7 +26,9 @@ router.get("/", async (req, res) => {
     const calculations = await RateCalculation.find({
       userId: getDataOwnerId(req.user),
       businessOwnerId: req.businessOwnerId,
-    }).sort({ calculationDate: -1 });
+    })
+      .sort({ calculationDate: -1 })
+      .lean();
     res.json(calculations);
   } catch (error) {
     res

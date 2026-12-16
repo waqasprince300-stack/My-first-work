@@ -101,5 +101,7 @@ const partySchema = new mongoose.Schema(
 );
 
 partySchema.index({ userId: 1, businessOwnerId: 1, name: 1 }, { unique: true });
+partySchema.index({ userId: 1, deletedAt: 1, name: 1 });
+partySchema.index({ userId: 1, businessOwnerId: 1, deletedAt: 1 });
 
 module.exports = mongoose.model("Party", partySchema);

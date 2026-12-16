@@ -111,6 +111,11 @@ const paymentSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    billSettlementStage: {
+      type: String,
+      enum: ["", "in_bill", "post_bill"],
+      default: "",
+    },
     isLegacySettled: {
       type: Boolean,
       default: false,
@@ -132,6 +137,10 @@ function syncDateObj(doc) {
 
 paymentSchema.pre("save", function (next) {
   syncDateObj(this);
+  if (this.isModified("receipt") || typeof this.hasReceipt !== "boolean") {
+    this.hasReceipt =
+      typeof this.receipt === "string" && this.receipt.trim() !== "";
+  }
   next();
 });
 
@@ -153,5 +162,11 @@ paymentSchema.pre("findOneAndUpdate", function (next) {
 paymentSchema.index({ userId: 1, businessOwnerId: 1, createdAt: -1 });
 paymentSchema.index({ userId: 1, businessOwnerId: 1, partyId: 1 });
 paymentSchema.index({ userId: 1, createdAt: -1 });
+paymentSchema.index({ userId: 1, partyId: 1, createdAt: -1 });
+paymentSchema.index({ userId: 1, businessOwnerId: 1, ownerBillId: 1 });
+paymentSchema.index({ userId: 1, businessOwnerId: 1, linkedLot: 1 });
+paymentSchema.index({ userId: 1, businessOwnerId: 1, type: 1, createdAt: -1 });
+paymentSchema.index({ userId: 1, businessOwnerId: 1, isLegacySettled: 1 });
+paymentSchema.index({ userId: 1, businessOwnerId: 1, billedInBillNo: 1 });
 
 module.exports = mongoose.model("Payment", paymentSchema);

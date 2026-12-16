@@ -554,10 +554,10 @@ const resolveCombinedDupattaAutoCompletion = async (
     status: "completed",
     ...(mainLot.ownerBillId
       ? {
-          ownerBillId: mainLot.ownerBillId,
-          billedInBillNo: mainLot.billedInBillNo ?? null,
-          billedInBookNo: mainLot.billedInBookNo ?? null,
-        }
+        ownerBillId: mainLot.ownerBillId,
+        billedInBillNo: mainLot.billedInBillNo ?? null,
+        billedInBookNo: mainLot.billedInBookNo ?? null,
+      }
       : {}),
   };
 };
@@ -678,7 +678,7 @@ router.get("/", async (req, res) => {
 
     const statusQ = String(req.query.status || "").trim();
     if (statusQ) {
-      filter.status = new RegExp(`^${escapeRegexString(statusQ)}$`, "i");
+      filter.status = statusQ.toLowerCase();
     }
 
     const pagination = parsePaginationQuery(req);
@@ -735,13 +735,18 @@ router.post("/:id/approve-completion", async (req, res) => {
     const skipBillable = Boolean(req.body?.skipBillable);
 
     const lotIdStr = String(lot._id);
+    const peSelect = "_id completeDate partyBillAmount pendingRevision businessOwnerId";
     let peDoc = await PartyEdit.findOne({
       lotId: lotIdStr,
       userId,
       businessOwnerId: lot.businessOwnerId,
-    });
+    })
+      .select(peSelect)
+      .lean();
     if (!peDoc) {
-      peDoc = await PartyEdit.findOne({ lotId: lotIdStr, userId });
+      peDoc = await PartyEdit.findOne({ lotId: lotIdStr, userId })
+        .select(peSelect)
+        .lean();
     }
 
     const fallbackRecDate = new Date();
@@ -998,15 +1003,15 @@ router.get("/:id", async (req, res) => {
     const filter = isParty(req.user)
       ? getPartyAccessibleLotFilter(req.user, { _id: req.params.id })
       : getScopedFilter(req, { _id: req.params.id });
-    const lot = await GhausiaLot.findOne(filter).populate(
-      "businessOwnerId",
-      "name",
-    );
+    const lot = await GhausiaLot.findOne(filter)
+      .populate("businessOwnerId", "name")
+      .lean();
     if (!lot) {
       return res.status(404).json({ message: "Lot not found" });
     }
+    const plainLot = { ...lot, id: String(lot._id) };
     if (isParty(req.user)) {
-      const stripped = stripPrivateLotFieldsForParty(lot);
+      const stripped = stripPrivateLotFieldsForParty(plainLot);
       if (stripped.businessOwnerId && typeof stripped.businessOwnerId === "object") {
         const pid = String(req.user.partyId || "").trim();
         const partyDoc =
@@ -1024,7 +1029,7 @@ router.get("/:id", async (req, res) => {
       }
       return res.json(stripped);
     }
-    res.json(lot);
+    res.json(plainLot);
   } catch (error) {
     res
       .status(500)
@@ -1722,7 +1727,7 @@ router.patch("/:id", async (req, res) => {
             Number(payload.billAmount) !== Number(existing.billAmount || 0)) ||
             (payload.totalAmount !== undefined &&
               Number(payload.totalAmount) !==
-                Number(existing.totalAmount ?? existing.billAmount ?? 0)))
+              Number(existing.totalAmount ?? existing.billAmount ?? 0)))
         ) {
           return res.status(409).json({
             code: "LOT_LOCKED_IN_OWNER_BILL",
@@ -1732,7 +1737,7 @@ router.patch("/:id", async (req, res) => {
         if (
           payload.ownerBillingChoice !== undefined &&
           String(payload.ownerBillingChoice) !==
-            String(existing.ownerBillingChoice || "separate")
+          String(existing.ownerBillingChoice || "separate")
         ) {
           return res.status(409).json({
             code: "LOT_LOCKED_IN_OWNER_BILL",
@@ -1762,7 +1767,7 @@ router.patch("/:id", async (req, res) => {
             !allowRevisionAmountUpdate &&
             pendingLinkedUpdate.billAmount !== undefined &&
             Number(pendingLinkedUpdate.billAmount) !==
-              Number(linkedDoc.billAmount || 0)
+            Number(linkedDoc.billAmount || 0)
           ) {
             return res.status(409).json({
               code: "LOT_LOCKED_IN_OWNER_BILL",
@@ -1772,7 +1777,7 @@ router.patch("/:id", async (req, res) => {
           if (
             pendingLinkedUpdate.ownerBillingChoice !== undefined &&
             String(pendingLinkedUpdate.ownerBillingChoice) !==
-              String(linkedDoc.ownerBillingChoice || "separate")
+            String(linkedDoc.ownerBillingChoice || "separate")
           ) {
             return res.status(409).json({
               code: "LOT_LOCKED_IN_OWNER_BILL",
@@ -1795,13 +1800,13 @@ router.patch("/:id", async (req, res) => {
       });
       if (!lot) {
         if (newDupattaLot) {
-          await GhausiaLot.findByIdAndDelete(newDupattaLot._id).catch(() => {});
+          await GhausiaLot.findByIdAndDelete(newDupattaLot._id).catch(() => { });
         }
         return res.status(404).json({ message: "Lot not found" });
       }
     } catch (mainUpdateErr) {
       if (newDupattaLot) {
-        await GhausiaLot.findByIdAndDelete(newDupattaLot._id).catch(() => {});
+        await GhausiaLot.findByIdAndDelete(newDupattaLot._id).catch(() => { });
       }
       throw mainUpdateErr;
     }
@@ -2166,15 +2171,15 @@ router.delete("/:id", async (req, res) => {
       PartyEdit.deleteMany({ lotId: String(lot._id), userId, ...(lotBizId ? { businessOwnerId: lotBizId } : {}) }),
       ...(linkedKeysToClear.length
         ? [
-            Payment.updateMany(
-              {
-                userId,
-                ...(lotBizId ? { businessOwnerId: lotBizId } : {}),
-                linkedLot: { $in: linkedKeysToClear },
-              },
-              { $set: { linkedLot: "" } },
-            ),
-          ]
+          Payment.updateMany(
+            {
+              userId,
+              ...(lotBizId ? { businessOwnerId: lotBizId } : {}),
+              linkedLot: { $in: linkedKeysToClear },
+            },
+            { $set: { linkedLot: "" } },
+          ),
+        ]
         : []),
     ]);
 

@@ -75,5 +75,7 @@ const notificationSchema = new mongoose.Schema(
 notificationSchema.index({ userId: 1, createdAt: -1 });
 notificationSchema.index({ userId: 1, readAt: 1 });
 notificationSchema.index({ userId: 1, type: 1, lotId: 1, readAt: 1 });
+notificationSchema.index({ lotId: 1, type: 1, readAt: 1 });
+notificationSchema.index({ userId: 1, readAt: 1, type: 1 });
 
 module.exports = mongoose.model("Notification", notificationSchema);

@@ -61,4 +61,10 @@ const rateCalculationSchema = new mongoose.Schema(
   },
 );
 
+rateCalculationSchema.index({
+  userId: 1,
+  businessOwnerId: 1,
+  calculationDate: -1,
+});
+
 module.exports = mongoose.model("RateCalculation", rateCalculationSchema);

@@ -28,7 +28,7 @@ const isOwnerAdminApproved = async (user) => {
   if (!user || user.role !== "party") return true;
   const ownerId = user.ownerId || user.approvedBy;
   if (!ownerId) return false;
-  const owner = await fetchFreshAuthUser(ownerId);
+  const owner = await User.findById(String(ownerId).trim()).select("status").lean();
   return Boolean(owner && owner.status === "approved");
 };
 

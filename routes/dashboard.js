@@ -70,7 +70,7 @@ router.get("/summary", async (req, res) => {
             : getScopedFilter(req, { deletedAt: null }),
         );
 
-    const [statusAgg, paymentAgg, paymentDetailAgg, activePartyIds, totalParties, activeOwners] =
+    const [statusAgg, paymentDetailAgg, activePartyIds, totalParties, activeOwners] =
       await Promise.all([
         GhausiaLot.aggregate([
           { $match: aggLotFilter },
@@ -79,16 +79,6 @@ router.get("/summary", async (req, res) => {
               _id: "$status",
               count: { $sum: 1 },
               billAmount: { $sum: { $ifNull: ["$billAmount", 0] } },
-            },
-          },
-        ]),
-        Payment.aggregate([
-          { $match: aggPaymentFilter },
-          {
-            $group: {
-              _id: "$type",
-              total: { $sum: { $ifNull: ["$amount", 0] } },
-              count: { $sum: 1 },
             },
           },
         ]),
@@ -148,11 +138,11 @@ router.get("/summary", async (req, res) => {
       .filter((row) => normalizeStatusKey(row._id) === "completed")
       .reduce((sum, row) => sum + Number(row.billAmount || 0), 0);
 
-    const ownerIn = paymentAgg
-      .filter((row) => String(row._id) === "Received")
+    const ownerIn = paymentDetailAgg
+      .filter((row) => String(row._id?.type || "") === "Received")
       .reduce((sum, row) => sum + Number(row.total || 0), 0);
-    const paidOut = paymentAgg
-      .filter((row) => String(row._id) === "Paid")
+    const paidOut = paymentDetailAgg
+      .filter((row) => String(row._id?.type || "") === "Paid")
       .reduce((sum, row) => sum + Number(row.total || 0), 0);
 
     const partyPaidTotal = isParty(req.user) ? paidOut : 0;
