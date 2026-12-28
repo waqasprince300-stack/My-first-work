@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const SavedDesign = require("../models/SavedDesign");
+const { safeErrorJson } = require("../utils/safeError");
 const {
   getDataOwnerId,
   requireAdminUser,
@@ -37,7 +38,7 @@ router.get("/", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error fetching saved designs", error: error.message });
+      .json(safeErrorJson("Error fetching saved designs", error));
   }
 });
 
@@ -57,7 +58,7 @@ router.get("/:id", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error fetching saved design", error: error.message });
+      .json(safeErrorJson("Error fetching saved design", error));
   }
 });
 
@@ -119,7 +120,7 @@ router.delete("/:id", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error deleting saved design", error: error.message });
+      .json(safeErrorJson("Error deleting saved design", error));
   }
 });
 

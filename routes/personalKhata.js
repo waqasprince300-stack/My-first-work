@@ -1,6 +1,7 @@
 const express = require("express");
 const PersonalKhata = require("../models/PersonalKhata");
 const { emitOrgChange } = require("../utils/realtime");
+const { safeErrorJson } = require("../utils/safeError");
 
 const router = express.Router();
 
@@ -111,13 +112,31 @@ router.get("/", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error loading Personal Khata", error: error.message });
+      .json(safeErrorJson("Error loading Personal Khata", error));
   }
 });
 
 router.put("/", async (req, res) => {
   try {
     const payload = sanitizeKhataPayload(req.body);
+    const rawExpected = req.body?.expectedUpdatedAt;
+    if (rawExpected !== undefined && rawExpected !== null && String(rawExpected).trim() !== "") {
+      const expectedDate = new Date(rawExpected);
+      if (!Number.isNaN(expectedDate.getTime())) {
+        const existing = await PersonalKhata.findOne({ userId: req.user._id }).lean();
+        if (
+          existing &&
+          existing.updatedAt &&
+          new Date(existing.updatedAt).getTime() > expectedDate.getTime() + 1000
+        ) {
+          return res.status(409).json({
+            message: "Personal Khata was updated on another device.",
+            code: "KHATA_CONFLICT",
+            serverState: toResponse(existing),
+          });
+        }
+      }
+    }
     console.log(`[Personal Khata] Saving for user ${req.user._id} | Businesses: ${payload.businesses.length} | Contacts: ${payload.contacts.length} | Entries: ${payload.entries.length}`);
 
     const doc = await PersonalKhata.findOneAndUpdate(
@@ -136,9 +155,16 @@ router.put("/", async (req, res) => {
 
     res.json(toResponse(doc));
   } catch (error) {
+    const status = error?.statusCode === 400 ? 400 : 500;
     res
-      .status(error?.statusCode === 400 ? 400 : 500)
-      .json({ message: error?.statusCode === 400 ? error.message : "Error saving Personal Khata", error: error.message });
+      .status(status)
+      .json(
+        safeErrorJson(
+          status === 400 ? error.message : "Error saving Personal Khata",
+          error,
+          { exposeClientMessage: status === 400 },
+        ),
+      );
   }
 });
 

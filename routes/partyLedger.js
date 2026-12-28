@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const PartyLedger = require("../models/PartyLedger");
+const { safeErrorJson } = require("../utils/safeError");
 const {
   getBusinessOwnerFilter,
   getDataOwnerId,
@@ -46,7 +47,7 @@ router.get("/", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error fetching ledger", error: error.message });
+      .json(safeErrorJson("Error fetching ledger", error));
   }
 });
 
@@ -70,7 +71,11 @@ router.post("/", async (req, res) => {
           : 500;
     res
       .status(status)
-      .json({ message: "Error creating ledger entry", error: error.message });
+      .json(
+        safeErrorJson("Error creating ledger entry", error, {
+          exposeClientMessage: status === 400 || status === 409,
+        }),
+      );
   }
 });
 
@@ -100,7 +105,11 @@ router.patch("/:id", async (req, res) => {
           : 500;
     res
       .status(status)
-      .json({ message: "Error updating ledger entry", error: error.message });
+      .json(
+        safeErrorJson("Error updating ledger entry", error, {
+          exposeClientMessage: status === 400 || status === 409,
+        }),
+      );
   }
 });
 

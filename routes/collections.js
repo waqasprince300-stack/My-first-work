@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const Collection = require("../models/Collection");
+const { safeErrorJson } = require("../utils/safeError");
 const {
   getDataOwnerId,
   requireAdminUser,
@@ -33,7 +34,7 @@ router.get("/", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error fetching collections", error: error.message });
+      .json(safeErrorJson("Error fetching collections", error));
   }
 });
 
@@ -53,7 +54,7 @@ router.get("/:id", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error fetching collection", error: error.message });
+      .json(safeErrorJson("Error fetching collection", error));
   }
 });
 
@@ -115,7 +116,7 @@ router.delete("/:id", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error deleting collection", error: error.message });
+      .json(safeErrorJson("Error deleting collection", error));
   }
 });
 

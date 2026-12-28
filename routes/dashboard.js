@@ -4,6 +4,7 @@ const BusinessOwner = require("../models/BusinessOwner");
 const GhausiaLot = require("../models/GhausiaLot");
 const Party = require("../models/Party");
 const Payment = require("../models/Payment");
+const { safeErrorJson } = require("../utils/safeError");
 const {
   getDataOwnerId,
   getScopedFilter,
@@ -155,6 +156,7 @@ router.get("/summary", async (req, res) => {
 
     paymentDetailAgg.forEach((row) => {
       const type = String(row._id?.type || "");
+      if (type === "Tally") return;
       const partyLower = String(row._id?.partyLower || "").trim().toLowerCase();
       const total = Number(row.total || 0);
       const count = Number(row.count || 0);
@@ -212,10 +214,7 @@ router.get("/summary", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({
-        message: "Error fetching dashboard summary",
-        error: error.message,
-      });
+      .json(safeErrorJson("Error fetching dashboard summary", error));
   }
 });
 

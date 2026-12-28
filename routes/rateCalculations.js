@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const RateCalculation = require("../models/RateCalculation");
+const { safeErrorJson } = require("../utils/safeError");
 const {
   getDataOwnerId,
   requireAdminUser,
@@ -33,7 +34,7 @@ router.get("/", async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Error fetching calculations", error: error.message });
+      .json(safeErrorJson("Error fetching calculations", error));
   }
 });
 
