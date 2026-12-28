@@ -57,6 +57,24 @@ const postBillSettlementSchema = new mongoose.Schema(
   { _id: false },
 );
 
+const billAuditEntrySchema = new mongoose.Schema(
+  {
+    at: { type: Date, default: Date.now },
+    action: {
+      type: String,
+      enum: ["created", "updated", "post_bill_settlement", "cascade_recalc"],
+      default: "updated",
+    },
+    actorName: { type: String, default: "" },
+    summary: { type: String, default: "" },
+    oldGrandTotal: { type: Number, default: null },
+    newGrandTotal: { type: Number, default: null },
+    oldCurrentTotal: { type: Number, default: null },
+    newCurrentTotal: { type: Number, default: null },
+  },
+  { _id: false },
+);
+
 const ownerBillSchema = new mongoose.Schema(
   {
     userId: {
@@ -162,6 +180,11 @@ const ownerBillSchema = new mongoose.Schema(
     notes: {
       type: String,
       default: "",
+    },
+    // Lightweight edit / settlement audit history (newest entries capped at 50)
+    auditLog: {
+      type: [billAuditEntrySchema],
+      default: [],
     },
   },
   {

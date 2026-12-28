@@ -14,10 +14,27 @@ const {
   sanitizeBillPayload,
   computeCascadeNextBillTotals,
 } = require("../utils/ownerBillMath");
+const {
+  buildBillCreatedAudit,
+  buildBillUpdatedAudit,
+  buildPostBillSettlementAudit,
+  buildCascadeRecalcAudit,
+} = require("../utils/ownerBillAudit");
 
 const normalize = (doc) => {
   const obj = typeof doc?.toObject === "function" ? doc.toObject() : doc;
   return { ...obj, id: obj._id.toString() };
+};
+
+const applyAuditLogUpdate = (updateSet, existingAuditLog, entry) => {
+  if (!entry) return { $set: updateSet };
+  if (Array.isArray(existingAuditLog)) {
+    return {
+      $set: updateSet,
+      $push: { auditLog: { $each: [entry], $slice: -50 } },
+    };
+  }
+  return { $set: { ...updateSet, auditLog: [entry] } };
 };
 
 const isValidObjectId = (val) =>
@@ -412,6 +429,8 @@ async function cascadeChainedSubsequentBills({
   startAfterBillNo,
   oldChainTailGrand,
   newChainTailGrand,
+  triggerBillNo = startAfterBillNo,
+  reason = "updated",
 }) {
   if (!bizId) return [];
   const laterBills = await OwnerBill.find({
@@ -444,12 +463,16 @@ async function cascadeChainedSubsequentBills({
     }
 
     const computedNext = computeCascadeNextBillTotals(lb, nextNewSabqa);
+    const cascadeAudit = buildCascadeRecalcAudit({
+      prevBill: lb,
+      nextComputed: computedNext,
+      triggerBillNo,
+      reason,
+    });
 
     await OwnerBill.updateOne(
       { _id: lb._id },
-      {
-        $set: computedNext,
-      },
+      applyAuditLogUpdate(computedNext, lb.auditLog, cascadeAudit),
     );
 
     const updatedObj = {
@@ -1116,6 +1139,7 @@ router.post("/", async (req, res) => {
       ...cleanBody,
       userId,
       businessOwnerId: bizId,
+      auditLog: [buildBillCreatedAudit(cleanBody, req.user)],
     });
     const saved = await bill.save();
     let billPaymentsUpdated = false;
@@ -1302,9 +1326,12 @@ router.patch("/:id", async (req, res) => {
       });
     }
 
+    const auditEntry = buildBillUpdatedAudit(prevObj, cleanBody, req.user);
+    const updateDoc = applyAuditLogUpdate(cleanBody, prevObj.auditLog, auditEntry);
+
     const bill = await OwnerBill.findOneAndUpdate(
       { _id: prevBill._id, userId },
-      { $set: cleanBody },
+      updateDoc,
       { new: true, runValidators: true }
     );
     if (!bill) {
@@ -1335,6 +1362,7 @@ router.patch("/:id", async (req, res) => {
             startAfterBillNo: prevBill.billNo,
             oldChainTailGrand: prevBill.grandTotalBaqaya,
             newChainTailGrand: prevPred ? prevPred.grandTotalBaqaya : prevBill.sabqaBaqaya,
+            reason: "draft_revert",
           });
         } catch (cascadeErr) {
           console.warn("Could not cascade after draft revert:", cascadeErr.message);
@@ -1659,10 +1687,19 @@ router.post("/:id/settlements", async (req, res) => {
     };
     const cleanBody = sanitizeBillPayload(mergedRaw);
 
+    const settlementAudit = buildPostBillSettlementAudit({
+      prevBill: prevObj,
+      nextBill: cleanBody,
+      kind,
+      amount: newEntry.amount,
+      note: newEntry.note,
+      user: req.user,
+    });
+
     const updatedBill = await OwnerBill.findOneAndUpdate(
       { _id: prevBill._id, userId },
-      {
-        $set: {
+      applyAuditLogUpdate(
+        {
           issuedNetPayable: cleanBody.issuedNetPayable,
           postBillSettlements: cleanBody.postBillSettlements,
           totalPostBillCash: cleanBody.totalPostBillCash,
@@ -1670,7 +1707,9 @@ router.post("/:id/settlements", async (req, res) => {
           totalPostBillSettled: cleanBody.totalPostBillSettled,
           grandTotalBaqaya: cleanBody.grandTotalBaqaya,
         },
-      },
+        prevObj.auditLog,
+        settlementAudit,
+      ),
       { new: true, runValidators: true },
     );
     if (!updatedBill) {
@@ -1773,6 +1812,7 @@ router.delete("/:id", async (req, res) => {
           startAfterBillNo: bill.billNo,
           oldChainTailGrand: bill.grandTotalBaqaya,
           newChainTailGrand: pred ? pred.grandTotalBaqaya : bill.sabqaBaqaya,
+          reason: "deleted",
         });
       } catch (cascadeErr) {
         console.warn("Could not cascade subsequent bills after delete:", cascadeErr.message);
