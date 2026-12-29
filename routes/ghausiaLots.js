@@ -620,6 +620,29 @@ const syncPartyLedgerForLot = async (lot, userId, businessOwnerId) => {
   };
 
 
+  if (typeof PartyLedger.findOneAndUpdate === "function") {
+    const prevEntry = await PartyLedger.findOneAndUpdate(
+      {
+        userId,
+        businessOwnerId,
+        lotId: entryData.lotId,
+      },
+      { $set: entryData },
+      { upsert: true, new: false, runValidators: true },
+    );
+    const reassigned =
+      Boolean(prevEntry) && String(prevEntry.partyId || "") !== String(entryData.partyId || "");
+    if (reassigned) {
+      await clearPartyOwnedEditFields({ userId, businessOwnerId, lotId: String(entryData.lotId) });
+    } else {
+      await PartyEdit.updateMany(
+        { userId, lotId: String(entryData.lotId) },
+        { $set: { overrideStatus: "" } },
+      );
+    }
+    return prevEntry ? { ...prevEntry.toObject?.(), ...entryData } : entryData;
+  }
+
   const existing = await PartyLedger.findOne({
     userId,
     businessOwnerId,
@@ -1794,13 +1817,26 @@ router.patch("/:id", async (req, res) => {
 
     let lot;
     try {
-      lot = await GhausiaLot.findOneAndUpdate(lotQuery, payload, {
+      const atomicLotQuery = {
+        ...lotQuery,
+        ...(existing?.status && (isParty(req.user) || payload.status !== undefined)
+          ? { status: existing.status }
+          : {}),
+        ...(newDupattaLot ? { linkedLotId: existing?.linkedLotId ?? null } : {}),
+      };
+      lot = await GhausiaLot.findOneAndUpdate(atomicLotQuery, payload, {
         new: true,
         runValidators: true,
       });
       if (!lot) {
         if (newDupattaLot) {
           await GhausiaLot.findByIdAndDelete(newDupattaLot._id).catch(() => { });
+        }
+        if (existing) {
+          return res.status(409).json({
+            code: "LOT_CONCURRENT_MODIFICATION",
+            message: "This lot was just updated. Please refresh and try again.",
+          });
         }
         return res.status(404).json({ message: "Lot not found" });
       }

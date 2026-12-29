@@ -169,11 +169,17 @@ router.delete("/:id", async (req, res) => {
       return res.status(400).json({ message: "Cannot delete the default workspace. Set another workspace as default first." });
     }
 
-    // Soft delete
+    // Atomic soft delete prevents double "(Deleted <ts>)" suffix on concurrent double-tap
+    const cleanBaseName = String(owner.name || "").replace(/(?: \(Deleted \d+\))+$/, "");
     const deletedSuffix = ` (Deleted ${Date.now()})`;
-    owner.deletedAt = new Date();
-    owner.name = owner.name + deletedSuffix;
-    await owner.save();
+    const trashedOwner = await BusinessOwner.findOneAndUpdate(
+      { _id: owner._id, userId: uid, deletedAt: null },
+      { $set: { deletedAt: new Date(), name: cleanBaseName + deletedSuffix } },
+      { new: true },
+    );
+    if (!trashedOwner) {
+      return res.status(400).json({ message: "Workspace is already in trash" });
+    }
 
     clearWorkspaceCaches();
 
@@ -217,9 +223,17 @@ router.post("/:id/restore", async (req, res) => {
       return res.status(404).json({ message: "Workspace not found in trash" });
     }
 
+    const restoredName = String(owner.name || "").replace(/(?: \(Deleted \d+\))+$/, "");
+    const restoredOwner = await BusinessOwner.findOneAndUpdate(
+      { _id: owner._id, userId: uid, deletedAt: { $ne: null } },
+      { $set: { deletedAt: null, name: restoredName } },
+      { new: true },
+    );
+    if (!restoredOwner) {
+      return res.status(404).json({ message: "Workspace not found in trash" });
+    }
     owner.deletedAt = null;
-    owner.name = owner.name.replace(/ \(Deleted \d+\)$/, "");
-    await owner.save();
+    owner.name = restoredName;
 
     clearWorkspaceCaches();
 

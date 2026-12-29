@@ -266,25 +266,47 @@ const lotPicturesMaxFromColors = (colors) => {
   return Math.floor(n);
 };
 
-async function assertLotImagesWithinColorLimit(req, lotId, lotImages) {
+const partyEditLotLocks = new Map();
+async function withPartyEditLotLock(lockKey, fn) {
+  const prev = partyEditLotLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chain = prev.then(() => current, () => current);
+  partyEditLotLocks.set(lockKey, chain);
+  try {
+    await prev.catch(() => {});
+    return await fn();
+  } finally {
+    release();
+    if (partyEditLotLocks.get(lockKey) === chain) {
+      partyEditLotLocks.delete(lockKey);
+    }
+  }
+}
+
+async function assertLotImagesWithinColorLimit(req, lotId, lotImages, preloadedLot = null) {
   if (lotImages === undefined) return null;
   if (!Array.isArray(lotImages)) {
     return "lotImages must be an array";
   }
-  let lot;
-  if (isParty(req.user)) {
-    lot = await GhausiaLot.findOne(
-      getPartyAccessibleLotFilter(req.user, { _id: lotId }),
-    )
-      .select("colors")
-      .lean();
-  } else {
-    lot = await GhausiaLot.findOne({
-      _id: lotId,
-      userId: getDataOwnerId(req.user),
-    })
-      .select("colors")
-      .lean();
+  let lot = preloadedLot && preloadedLot.colors !== undefined ? preloadedLot : null;
+  if (!lot) {
+    if (isParty(req.user)) {
+      lot = await GhausiaLot.findOne(
+        getPartyAccessibleLotFilter(req.user, { _id: lotId }),
+      )
+        .select("colors")
+        .lean();
+    } else {
+      lot = await GhausiaLot.findOne({
+        _id: lotId,
+        userId: getDataOwnerId(req.user),
+      })
+        .select("colors")
+        .lean();
+    }
   }
   if (!lot) return "Lot not found";
   const max = lotPicturesMaxFromColors(lot.colors);
@@ -540,12 +562,65 @@ const withVoiceFlags = (docObj) => ({
   ...docObj,
   id: docObj?._id ? String(docObj._id) : docObj?.id,
   hasPartyVoiceNote:
-    typeof docObj?.partyVoiceNote === "string" &&
-    docObj.partyVoiceNote.trim() !== "",
+    Boolean(docObj?.hasPartyVoiceNote) ||
+    (typeof docObj?.partyVoiceNote === "string" &&
+      docObj.partyVoiceNote.trim() !== ""),
   hasAdminVoiceNote:
-    typeof docObj?.adminVoiceNote === "string" &&
-    docObj.adminVoiceNote.trim() !== "",
+    Boolean(docObj?.hasAdminVoiceNote) ||
+    (typeof docObj?.adminVoiceNote === "string" &&
+      docObj.adminVoiceNote.trim() !== ""),
 });
+
+const hasPersistedSlimFlags = (doc) =>
+  typeof doc?.hasReceipt === "boolean" &&
+  typeof doc?.hasPartyVoiceNote === "boolean" &&
+  typeof doc?.hasAdminVoiceNote === "boolean" &&
+  typeof doc?.lotImagesCount === "number";
+
+const ensureSlimPartyEditFlags = async (docObj) => {
+  if (!docObj || hasPersistedSlimFlags(docObj) || typeof PartyEdit.aggregate !== "function") {
+    return docObj;
+  }
+  try {
+    const [resolved] = await resolvePartyEditsMediaMeta(PartyEdit, [docObj]);
+    return resolved || docObj;
+  } catch {
+    return docObj;
+  }
+};
+
+/**
+ * Slim write-response serializer: returns updated metadata + accurate boolean/count flags
+ * WITHOUT echoing megabytes of base64 blobs (`receipt`, `lotImages`, `partyVoiceNote`, `adminVoiceNote`)
+ * back over slow mobile connections.
+ */
+const serializeSlimPartyEditWriteResponse = (docObj, user) => {
+  const lotImagesCount = Array.isArray(docObj?.lotImages)
+    ? docObj.lotImages.length
+    : Number(docObj?.lotImagesCount) || 0;
+  const slim = {
+    ...docObj,
+    id: docObj?._id ? String(docObj._id) : docObj?.id,
+    hasReceipt:
+      Boolean(docObj?.hasReceipt) ||
+      (typeof docObj?.receipt === "string" && docObj.receipt.trim() !== ""),
+    hasPartyVoiceNote:
+      Boolean(docObj?.hasPartyVoiceNote) ||
+      (typeof docObj?.partyVoiceNote === "string" &&
+        docObj.partyVoiceNote.trim() !== ""),
+    hasAdminVoiceNote:
+      Boolean(docObj?.hasAdminVoiceNote) ||
+      (typeof docObj?.adminVoiceNote === "string" &&
+        docObj.adminVoiceNote.trim() !== ""),
+    lotImagesCount,
+    hasLotImages: lotImagesCount > 0,
+  };
+  delete slim.receipt;
+  delete slim.lotImages;
+  delete slim.partyVoiceNote;
+  delete slim.adminVoiceNote;
+  return isParty(user) ? stripPrivatePartyEditFieldsForParty(slim) : slim;
+};
 
 // Get single party edit
 router.get("/:id", async (req, res) => {
@@ -654,17 +729,23 @@ router.post("/", async (req, res) => {
           { ...payload, userId: ownerId, businessOwnerId },
           { new: true, runValidators: true },
         )
-      : await new PartyEdit({
-          ...payload,
-          userId: ownerId,
-          businessOwnerId,
-        }).save();
+          .select("-receipt -lotImages -partyVoiceNote -adminVoiceNote")
+          .lean()
+      : (
+          await new PartyEdit({
+            ...payload,
+            userId: ownerId,
+            businessOwnerId,
+          }).save()
+        ).toObject();
     emitOrgChange(req, "partyEdit", {
       lotId: String(savedPartyEdit.lotId || ""),
       partyId: targetLotPartyId,
       adminOnly: !targetLotPartyId,
     });
-    res.status(existingDoc ? 200 : 201).json(serializePartyEditForUser(savedPartyEdit.toObject(), req.user));
+    res
+      .status(existingDoc ? 200 : 201)
+      .json(serializeSlimPartyEditWriteResponse(savedPartyEdit, req.user));
   } catch (error) {
     const status =
       error?.code === 11000
@@ -708,10 +789,12 @@ router.patch("/:id", async (req, res) => {
       isParty(req.user) || touchesAdminNote || touchesMedia;
     let existing = null;
     if (needsExisting) {
+      const existingSelect =
+        touchesMedia || touchesAdminNote
+          ? "lotId partyBillAmount adminNotes adminVoiceNote adminVoiceNoteDuration receipt partyVoiceNote lotImages hasReceipt hasPartyVoiceNote hasAdminVoiceNote lotImagesCount"
+          : "lotId partyBillAmount adminNotes adminVoiceNoteDuration hasReceipt hasPartyVoiceNote hasAdminVoiceNote lotImagesCount";
       existing = await PartyEdit.findOne(accessFilter)
-        .select(
-          "lotId partyBillAmount adminNotes adminVoiceNote adminVoiceNoteDuration receipt partyVoiceNote lotImages",
-        )
+        .select(existingSelect)
         .lean();
       if (!existing) {
         return res.status(404).json({ message: "Party edit not found" });
@@ -774,11 +857,23 @@ router.patch("/:id", async (req, res) => {
     }
     const cleanPatch = stripOwnership(patch);
     syncPartyEditMediaFlagsOnWrite(cleanPatch, existing, { fillDefaults: false });
-    const partyEdit = await PartyEdit.findOneAndUpdate(
+    let patchQuery = PartyEdit.findOneAndUpdate(
       accessFilter,
       cleanPatch,
-      { new: true, runValidators: true },
+      {
+        new: true,
+        runValidators: true,
+        projection: "-receipt -lotImages -partyVoiceNote -adminVoiceNote",
+        lean: true,
+      },
     );
+    if (patchQuery && typeof patchQuery.select === "function") {
+      patchQuery = patchQuery.select("-receipt -lotImages -partyVoiceNote -adminVoiceNote");
+    }
+    if (patchQuery && typeof patchQuery.lean === "function") {
+      patchQuery = patchQuery.lean();
+    }
+    const partyEdit = await patchQuery;
     if (!partyEdit) {
       return res.status(404).json({ message: "Party edit not found" });
     }
@@ -796,7 +891,8 @@ router.patch("/:id", async (req, res) => {
       partyId: targetLotPartyId,
       adminOnly: !targetLotPartyId,
     });
-    res.json(serializePartyEditForUser(partyEdit.toObject(), req.user));
+    const readyPatchDoc = await ensureSlimPartyEditFlags(partyEdit);
+    res.json(serializeSlimPartyEditWriteResponse(readyPatchDoc, req.user));
   } catch (error) {
     const status =
       error?.code === 11000
@@ -812,18 +908,23 @@ router.patch("/:id", async (req, res) => {
 
 // Upsert party edit by lotId
 router.put("/lot/:lotId", async (req, res) => {
+  const { lotId } = req.params;
+  const userId = getDataOwnerId(req.user);
+  return withPartyEditLotLock(`${String(userId)}:${String(lotId)}`, async () => {
   try {
-    const { lotId } = req.params;
-    const userId = getDataOwnerId(req.user);
     let businessOwnerId = String(req.businessOwnerId || "").trim();
 
     let targetLotDoc = null;
     let targetLotStatus = "";
     let lotCreatedAt = null;
+    const lotProjection =
+      "businessOwnerId status createdAt billAmount partyId partyName colors lotNumber lotNo designNo suitComponent";
     if (isParty(req.user)) {
       const lot = await GhausiaLot.findOne(
         getPartyAccessibleLotFilter(req.user, { _id: lotId }),
-      );
+      )
+        .select(lotProjection)
+        .lean();
       if (!lot) {
         return res
           .status(404)
@@ -835,7 +936,7 @@ router.put("/lot/:lotId", async (req, res) => {
       lotCreatedAt = lot.createdAt || null;
     } else {
       const lot = await GhausiaLot.findOne({ _id: lotId, userId })
-        .select("businessOwnerId status createdAt billAmount partyId")
+        .select(lotProjection)
         .lean();
       if (!lot) {
         return res.status(404).json({ message: "Lot not found" });
@@ -860,6 +961,7 @@ router.put("/lot/:lotId", async (req, res) => {
         req,
         lotId,
         req.body.lotImages,
+        targetLotDoc,
       );
       if (lotImagesError) {
         return res.status(400).json({ message: lotImagesError });
@@ -874,23 +976,49 @@ router.put("/lot/:lotId", async (req, res) => {
         )
       : stripOwnership(req.body);
 
-    // Always resolve existing PartyEdit by (lotId, userId, businessOwnerId) with fallback to (lotId, userId)
-    // BEFORE lock checks and BEFORE updating by `_id`, so mismatched businessOwnerId never creates duplicates.
-    let existingPe = await PartyEdit.findOne({
-      lotId,
-      userId,
-      businessOwnerId,
-    })
-      .select(
-        "_id adminNotes adminVoiceNote adminVoiceNoteDuration receipt partyVoiceNote lotImages partyBillAmount billRevisionRequest",
-      )
+    const touchesAdminNote = ADMIN_LOCKED_NOTE_FIELDS.some((f) =>
+      Object.prototype.hasOwnProperty.call(picked, f),
+    );
+    const touchesMedia =
+      Object.prototype.hasOwnProperty.call(picked, "receipt") ||
+      Object.prototype.hasOwnProperty.call(picked, "partyVoiceNote") ||
+      Object.prototype.hasOwnProperty.call(picked, "adminVoiceNote") ||
+      Object.prototype.hasOwnProperty.call(picked, "lotImages");
+
+    const existingSelect =
+      touchesMedia || touchesAdminNote
+        ? "_id businessOwnerId adminNotes adminVoiceNote adminVoiceNoteDuration receipt partyVoiceNote lotImages hasReceipt hasPartyVoiceNote hasAdminVoiceNote lotImagesCount partyBillAmount billRevisionRequest amountChangeNote"
+        : "_id businessOwnerId adminNotes adminVoiceNoteDuration hasReceipt hasPartyVoiceNote hasAdminVoiceNote lotImagesCount partyBillAmount billRevisionRequest amountChangeNote";
+    const candidatePes = await PartyEdit.find({ lotId, userId })
+      .sort({ updatedAt: -1 })
+      .select(existingSelect)
       .lean();
-    if (!existingPe) {
-      existingPe = await PartyEdit.findOne({ lotId, userId })
-        .select(
-          "_id adminNotes adminVoiceNote adminVoiceNoteDuration receipt partyVoiceNote lotImages partyBillAmount billRevisionRequest",
-        )
-        .lean();
+    const existingPe =
+      candidatePes.find((d) => String(d.businessOwnerId || "") === businessOwnerId) ||
+      candidatePes[0] ||
+      null;
+
+    const bodyRevRaw = picked.billRevisionRequest ?? req.body?.billRevisionRequest;
+    const isAdminResolvingRev =
+      !isParty(req.user) &&
+      Object.prototype.hasOwnProperty.call(req.body || {}, "billRevisionRequest") &&
+      (bodyRevRaw === null ||
+        (bodyRevRaw &&
+          typeof bodyRevRaw === "object" &&
+          String(bodyRevRaw.status || "").toLowerCase() === "rejected"));
+    const isExplicitRevisionAction =
+      isAdminResolvingRev &&
+      (Boolean(picked.amountChangeNote && picked.amountChangeNote.source === "party-request") ||
+        Boolean(bodyRevRaw && String(bodyRevRaw.status || "").toLowerCase() === "rejected"));
+    if (
+      isExplicitRevisionAction &&
+      (!existingPe?.billRevisionRequest ||
+        String(existingPe.billRevisionRequest.status || "").toLowerCase() !== "pending")
+    ) {
+      return res.status(409).json({
+        code: "REVISION_ALREADY_RESOLVED",
+        message: "This bill revision request has already been processed.",
+      });
     }
 
     const lockError = enforcePartyPostApprovalLock(
@@ -903,10 +1031,6 @@ router.put("/lot/:lotId", async (req, res) => {
     if (lockError) {
       return res.status(403).json({ message: lockError });
     }
-
-    const touchesAdminNote = ADMIN_LOCKED_NOTE_FIELDS.some((f) =>
-      Object.prototype.hasOwnProperty.call(picked, f),
-    );
 
     if (
       (targetLotStatus === "completed" ||
@@ -963,12 +1087,37 @@ router.put("/lot/:lotId", async (req, res) => {
       Object.keys(unset).length > 0 ? { $set: data, $unset: unset } : data;
 
     const prevBillRev = existingPe?.billRevisionRequest || null;
+    const updateFilter = existingPe
+      ? {
+          _id: existingPe._id,
+          ...(isExplicitRevisionAction ? { "billRevisionRequest.status": "pending" } : {}),
+        }
+      : { lotId, userId, businessOwnerId };
 
-    const partyEdit = await PartyEdit.findOneAndUpdate(
-      existingPe ? { _id: existingPe._id } : { lotId, userId, businessOwnerId },
+    let upsertQuery = PartyEdit.findOneAndUpdate(
+      updateFilter,
       update,
-      { new: true, upsert: true, runValidators: true },
+      {
+        new: true,
+        upsert: !existingPe,
+        runValidators: true,
+        projection: "-receipt -lotImages -partyVoiceNote -adminVoiceNote",
+        lean: true,
+      },
     );
+    if (upsertQuery && typeof upsertQuery.select === "function") {
+      upsertQuery = upsertQuery.select("-receipt -lotImages -partyVoiceNote -adminVoiceNote");
+    }
+    if (upsertQuery && typeof upsertQuery.lean === "function") {
+      upsertQuery = upsertQuery.lean();
+    }
+    const partyEdit = await upsertQuery;
+    if (!partyEdit) {
+      return res.status(409).json({
+        code: "REVISION_ALREADY_RESOLVED",
+        message: "This bill revision request has already been processed.",
+      });
+    }
     const bodyRev = picked.billRevisionRequest ?? req.body?.billRevisionRequest;
     const isNewPendingBillRev =
       isParty(req.user) &&
@@ -1020,52 +1169,39 @@ router.put("/lot/:lotId", async (req, res) => {
       });
     }
 
-    res.json(serializePartyEditForUser(partyEdit.toObject(), req.user));
+    const readyUpsertDoc = await ensureSlimPartyEditFlags(partyEdit);
+    res.json(serializeSlimPartyEditWriteResponse(readyUpsertDoc, req.user));
 
-    const loadLotForNotify = async () => {
-      try {
-        return await GhausiaLot.findOne({ _id: lotId, userId }).lean();
-      } catch {
-        return null;
-      }
-    };
-
-    if (isNewPendingBillRev) {
-      const lotForNotify = await loadLotForNotify();
-      if (lotForNotify) {
-        void notifyBillRevisionRequest({
-          lot: lotForNotify,
-          ownerId: userId,
-          fromAmount: bodyRev.fromAmount,
-          toAmount: bodyRev.toAmount,
-          reason: bodyRev.reason,
-        });
-      }
-    } else if (revApproved || revRejected) {
-      const lotForNotify = await loadLotForNotify();
-      if (lotForNotify) {
-        void notifyBillRevisionResolved({
-          lot: lotForNotify,
-          ownerId: userId,
-          approved: Boolean(revApproved),
-          fromAmount: prevBillRev?.fromAmount ?? bodyRev?.fromAmount,
-          toAmount: prevBillRev?.toAmount ?? bodyRev?.toAmount,
-          note: bodyRev?.rejectionNote,
-        });
-        void Notification.updateMany(
-          { lotId: String(lotId), type: "bill_revision_request", readAt: null },
-          { $set: { readAt: new Date() } }
-        ).then((r) => {
-          if (r?.modifiedCount > 0) {
-            emitOrgChange(req, "notification", {
-              action: "notifications_marked_read",
-              targetUserId: String(req.user._id),
-              lotId: String(lotId),
-              category: "bill_revision",
-            });
-          }
-        }).catch(() => {});
-      }
+    if (isNewPendingBillRev && targetLotDoc) {
+      void notifyBillRevisionRequest({
+        lot: targetLotDoc,
+        ownerId: userId,
+        fromAmount: bodyRev.fromAmount,
+        toAmount: bodyRev.toAmount,
+        reason: bodyRev.reason,
+      });
+    } else if ((revApproved || revRejected) && targetLotDoc) {
+      void notifyBillRevisionResolved({
+        lot: targetLotDoc,
+        ownerId: userId,
+        approved: Boolean(revApproved),
+        fromAmount: prevBillRev?.fromAmount ?? bodyRev?.fromAmount,
+        toAmount: prevBillRev?.toAmount ?? bodyRev?.toAmount,
+        note: bodyRev?.rejectionNote,
+      });
+      void Notification.updateMany(
+        { lotId: String(lotId), type: "bill_revision_request", readAt: null },
+        { $set: { readAt: new Date() } }
+      ).then((r) => {
+        if (r?.modifiedCount > 0) {
+          emitOrgChange(req, "notification", {
+            action: "notifications_marked_read",
+            targetUserId: String(req.user._id),
+            lotId: String(lotId),
+            category: "bill_revision",
+          });
+        }
+      }).catch(() => {});
     }
   } catch (error) {
     const status =
@@ -1078,6 +1214,7 @@ router.put("/lot/:lotId", async (req, res) => {
       .status(status)
       .json({ message: "Error upserting party edit", error: error.message });
   }
+  });
 });
 
 // Delete party edit

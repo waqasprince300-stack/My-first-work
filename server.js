@@ -11,6 +11,7 @@ const socketIO = require("socket.io");
 const connectDB = require("./config/db");
 const errorHandler = require("./middleware/errorHandler");
 const { apiLimiter } = require("./middleware/rateLimit");
+const idempotencyMiddleware = require("./middleware/idempotency");
 const authenticate = require("./middleware/auth");
 const {
   requireApproved,
@@ -117,6 +118,17 @@ const corsOptions = {
     return callback(new Error("Not allowed by CORS"));
   },
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "X-Business-Owner-Id",
+    "x-business-owner-id",
+    "Idempotency-Key",
+    "X-Idempotency-Key",
+    "Accept",
+    "Cache-Control",
+    "Pragma",
+  ],
   credentials: true,
   maxAge: 86400,
 };
@@ -217,6 +229,7 @@ app.param("id", (req, res, next, id) => {
 
 // ✅ Routes
 app.use("/api", apiLimiter);
+app.use("/api", idempotencyMiddleware);
 app.use("/api", authRouter);
 app.use("/api/users", authenticate, requireApproved, usersRouter);
 app.use("/api/approval-users", authenticate, requireApproved, usersRouter);

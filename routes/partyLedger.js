@@ -61,7 +61,12 @@ router.post("/", async (req, res) => {
       businessOwnerId: req.businessOwnerId,
     });
     const savedEntry = await entry.save();
-    res.status(201).json(savedEntry);
+    const includeReceipts =
+      String(req.query.includeReceipts || "").toLowerCase() === "1" ||
+      req.query.includeReceipts === "true";
+    const out = savedEntry.toObject();
+    if (!includeReceipts) delete out.receipt;
+    res.status(201).json(out);
   } catch (error) {
     const status =
       error?.code === 11000
@@ -83,7 +88,10 @@ router.post("/", async (req, res) => {
 router.patch("/:id", async (req, res) => {
   try {
     if (!requireAdminUser(req, res)) return;
-    const entry = await PartyLedger.findOneAndUpdate(
+    const includeReceipts =
+      String(req.query.includeReceipts || "").toLowerCase() === "1" ||
+      req.query.includeReceipts === "true";
+    let updateQuery = PartyLedger.findOneAndUpdate(
       {
         _id: req.params.id,
         userId: getDataOwnerId(req.user),
@@ -92,6 +100,8 @@ router.patch("/:id", async (req, res) => {
       stripOwnership(req.body),
       { new: true, runValidators: true },
     );
+    if (!includeReceipts) updateQuery = updateQuery.select("-receipt");
+    const entry = await updateQuery.lean();
     if (!entry) {
       return res.status(404).json({ message: "Ledger entry not found" });
     }

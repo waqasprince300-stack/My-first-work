@@ -280,6 +280,12 @@ router.post("/broadcast", async (req, res) => {
 
     await announcement.save();
 
+    // Ensure any concurrent duplicate broadcast created at the same instant is deactivated
+    await Announcement.updateMany(
+      { ownerId, _id: { $ne: announcement._id }, isActive: true },
+      { $set: { isActive: false } },
+    );
+
     // Broadcast via socket ONLY to admin room and matching target party (or allPartiesRoom for "all")
     const serialized = serialize(announcement);
     emitOrgChange(req, "broadcast", {

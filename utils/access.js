@@ -213,12 +213,27 @@ const createBusinessOwnerResolver =
         const allowArchived =
           allowArchivedOnRead &&
           (req.method === "GET" || req.method === "HEAD");
-        const query = {
-          _id: cleanRequestedId,
-          userId,
-          ...(allowArchived ? {} : { status: "active", deletedAt: null }),
-        };
-        owner = await BusinessOwner.findOne(query).select("_id").lean();
+        if (
+          req._prefetchedBizOwnerPromise &&
+          req._prefetchedBizOwnerId === cleanRequestedId
+        ) {
+          const prefetched = await req._prefetchedBizOwnerPromise;
+          if (
+            prefetched &&
+            String(prefetched.userId || "") === String(userId) &&
+            (allowArchived ||
+              (prefetched.status === "active" && prefetched.deletedAt == null))
+          ) {
+            owner = prefetched;
+          }
+        } else {
+          const query = {
+            _id: cleanRequestedId,
+            userId,
+            ...(allowArchived ? {} : { status: "active", deletedAt: null }),
+          };
+          owner = await BusinessOwner.findOne(query).select("_id").lean();
+        }
         if (!owner) {
           return res.status(404).json({ message: "Business owner not found" });
         }

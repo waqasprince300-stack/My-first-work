@@ -8,7 +8,7 @@ const GhausiaLot = require("../models/GhausiaLot");
 const PartyLedger = require("../models/PartyLedger");
 const { getDataOwnerId, requireAdminUser } = require("../utils/access");
 const { emitOrgChange } = require("../utils/realtime");
-const { toDateOrNow, toIsoDateString } = require("../utils/dateHelpers");
+const { toDateOrNow, toIsoDateString, parseDateValue } = require("../utils/dateHelpers");
 const {
   toSafeNum,
   sanitizeBillPayload,
@@ -41,6 +41,30 @@ const isValidObjectId = (val) =>
   typeof val === "string"
     ? /^[0-9a-fA-F]{24}$/.test(val.trim())
     : mongoose.Types.ObjectId.isValid(val);
+
+/** Serialize OwnerBill mutations per userId so concurrent tabs/retries never interleave settlements or chain cascades. */
+const ownerBillLocks = new Map();
+const recentSettlementFingerprints = new Map();
+
+async function withOwnerBillLock(userId, fn) {
+  const key = String(userId || "anon");
+  const prev = ownerBillLocks.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chain = prev.then(() => current, () => current);
+  ownerBillLocks.set(key, chain);
+  try {
+    await prev.catch(() => {});
+    return await fn();
+  } finally {
+    release();
+    if (ownerBillLocks.get(key) === chain) {
+      ownerBillLocks.delete(key);
+    }
+  }
+}
 
 const formatLotLinkedKey = (item) => {
   const base = String(item?.lotNo || item?.lotNumber || "").trim();
@@ -102,13 +126,59 @@ async function markIncludedLotsForBill(bill, userId, bizId, now) {
   const protectedObjectIds = [];
   let billLotsMutated = false;
 
-  for (const item of bill.lots || []) {
-    const lotQuery = buildSingleLotFilter(item, userId, bizId);
-    if (!lotQuery) continue;
+  const billItems = Array.isArray(bill.lots) ? bill.lots : [];
+  if (billItems.length === 0) {
+    return { modifiedLotsCount, protectedObjectIds };
+  }
 
-    const targetLots = await GhausiaLot.find(lotQuery).select(
-      "_id status rate billAmount receivedBackDate completionApprovedAt suitComponent linkedLotId isRework ownerBillId",
+  // Batch-fetch target lots in parallel instead of 1-by-1 serial round-trips
+  const itemQueries = billItems.map((item) => ({
+    item,
+    lotQuery: buildSingleLotFilter(item, userId, bizId),
+  }));
+  const validPairs = itemQueries.filter((x) => Boolean(x.lotQuery));
+  if (validPairs.length === 0) {
+    return { modifiedLotsCount, protectedObjectIds };
+  }
+
+  const targetLotsPerItem = await Promise.all(
+    validPairs.map(({ lotQuery }) =>
+      GhausiaLot.find(lotQuery).select(
+        "_id status rate billAmount receivedBackDate completionApprovedAt suitComponent linkedLotId isRework ownerBillId",
+      ),
+    ),
+  );
+
+  // Collect all potential combined dupatta child IDs and fetch them in 1 single query
+  const candidateChildIds = [];
+  for (const targetLots of targetLotsPerItem) {
+    for (const tLot of targetLots || []) {
+      if (tLot.suitComponent !== "dupatta" && tLot.linkedLotId) {
+        candidateChildIds.push(tLot.linkedLotId);
+      }
+    }
+  }
+  const childMap = new Map();
+  if (candidateChildIds.length > 0 && typeof GhausiaLot.find === "function") {
+    const children = await GhausiaLot.find({
+      _id: { $in: candidateChildIds },
+      userId,
+      suitComponent: "dupatta",
+    }).select(
+      "_id status partyId ownerBillId ownerBillingChoice billAmount receivedBackDate completionApprovedAt",
     );
+    for (const c of children || []) {
+      childMap.set(String(c._id), c);
+    }
+  }
+
+  const lotBulkOps = [];
+  const ledgerBulkOps = [];
+
+  for (let idx = 0; idx < validPairs.length; idx += 1) {
+    const { item } = validPairs[idx];
+    const targetLots = targetLotsPerItem[idx] || [];
+
     for (const tLot of targetLots) {
       protectedObjectIds.push(tLot._id);
       if (item.preBillRate == null && String(tLot.ownerBillId || "") !== String(bill._id)) {
@@ -147,30 +217,28 @@ async function markIncludedLotsForBill(bill, userId, bizId, now) {
         setPatch.billAmount = itemAmount;
         setPatch.totalAmount = itemAmount;
       }
-      const uRes = await GhausiaLot.updateOne({ _id: tLot._id }, { $set: setPatch });
-      modifiedLotsCount += uRes.modifiedCount || 0;
 
-      await PartyLedger.updateMany(
-        { userId, lotId: String(tLot._id) },
-        {
-          $set: {
-            status: "completed",
-            ...(setPatch.billAmount !== undefined ? { billAmount: setPatch.billAmount } : {}),
-            ...(setPatch.receivedBackDate ? { completeDate: setPatch.receivedBackDate } : {}),
+      lotBulkOps.push({
+        updateOne: {
+          filter: { _id: tLot._id },
+          update: { $set: setPatch },
+        },
+      });
+      ledgerBulkOps.push({
+        updateMany: {
+          filter: { userId, lotId: String(tLot._id) },
+          update: {
+            $set: {
+              status: "completed",
+              ...(setPatch.billAmount !== undefined ? { billAmount: setPatch.billAmount } : {}),
+              ...(setPatch.receivedBackDate ? { completeDate: setPatch.receivedBackDate } : {}),
+            },
           },
         },
-      );
+      });
 
-      // Complete combined dupatta child alongside parent Kameez lot ONLY if billing is combined (not separate)
-      // and the dupatta isn't still active at a party.
       if (tLot.suitComponent !== "dupatta" && tLot.linkedLotId) {
-        const child = await GhausiaLot.findOne({
-          _id: tLot.linkedLotId,
-          userId,
-          suitComponent: "dupatta",
-        }).select(
-          "_id status partyId ownerBillId ownerBillingChoice billAmount receivedBackDate completionApprovedAt",
-        );
+        const child = childMap.get(String(tLot.linkedLotId));
         const childStatus = normalizeLotStatus(child?.status);
         const isCombinedChild =
           child &&
@@ -193,19 +261,45 @@ async function markIncludedLotsForBill(bill, userId, bizId, now) {
           };
           if (!child.completionApprovedAt) childPatch.completionApprovedAt = now;
           if (!child.receivedBackDate) childPatch.receivedBackDate = toDateOrNow(bill.date);
-          const cu = await GhausiaLot.updateOne({ _id: child._id }, { $set: childPatch });
-          modifiedLotsCount += cu.modifiedCount || 0;
 
-          await PartyLedger.updateMany(
-            { userId, lotId: String(child._id) },
-            {
-              $set: {
-                status: "completed",
-                ...(childPatch.receivedBackDate ? { completeDate: childPatch.receivedBackDate } : {}),
+          lotBulkOps.push({
+            updateOne: {
+              filter: { _id: child._id },
+              update: { $set: childPatch },
+            },
+          });
+          ledgerBulkOps.push({
+            updateMany: {
+              filter: { userId, lotId: String(child._id) },
+              update: {
+                $set: {
+                  status: "completed",
+                  ...(childPatch.receivedBackDate ? { completeDate: childPatch.receivedBackDate } : {}),
+                },
               },
             },
-          );
+          });
         }
+      }
+    }
+  }
+
+  if (lotBulkOps.length > 0) {
+    if (typeof GhausiaLot.bulkWrite === "function") {
+      const [lotRes] = await Promise.all([
+        GhausiaLot.bulkWrite(lotBulkOps, { ordered: false }),
+        ledgerBulkOps.length > 0 && typeof PartyLedger.bulkWrite === "function"
+          ? PartyLedger.bulkWrite(ledgerBulkOps, { ordered: false })
+          : Promise.resolve(),
+      ]);
+      modifiedLotsCount += lotRes?.modifiedCount || 0;
+    } else {
+      for (const op of lotBulkOps) {
+        const uRes = await GhausiaLot.updateOne(op.updateOne.filter, op.updateOne.update);
+        modifiedLotsCount += uRes?.modifiedCount || 0;
+      }
+      for (const op of ledgerBulkOps) {
+        await PartyLedger.updateMany(op.updateMany.filter, op.updateMany.update);
       }
     }
   }
@@ -242,6 +336,10 @@ async function restoreRevertedLotsFromBill(queryFilter, bill, userId) {
   const affectedLots = await GhausiaLot.find(queryFilter)
     .select("_id suitComponent linkedLotId")
     .lean();
+  if (!Array.isArray(affectedLots) || affectedLots.length === 0) return;
+
+  const lotOps = [];
+  const ledgerOps = [];
   for (const l of affectedLots) {
     const prev = prevByLotId.get(String(l._id));
     const childPrevStatus =
@@ -271,17 +369,38 @@ async function restoreRevertedLotsFromBill(queryFilter, bill, userId) {
         : {}),
     };
 
-    await GhausiaLot.updateOne({ _id: l._id }, { $set: lotSet });
-    await PartyLedger.updateMany(
-      { userId, lotId: String(l._id) },
-      {
-        $set: {
-          status: restoredStatus,
-          ...(prev?.billAmount != null ? { billAmount: prev.billAmount } : {}),
-          ...(clearedOnRevert ? { completeDate: null } : {}),
+    lotOps.push({
+      updateOne: {
+        filter: { _id: l._id },
+        update: { $set: lotSet },
+      },
+    });
+    ledgerOps.push({
+      updateMany: {
+        filter: { userId, lotId: String(l._id) },
+        update: {
+          $set: {
+            status: restoredStatus,
+            ...(prev?.billAmount != null ? { billAmount: prev.billAmount } : {}),
+            ...(clearedOnRevert ? { completeDate: null } : {}),
+          },
         },
       },
-    );
+    });
+  }
+
+  if (typeof GhausiaLot.bulkWrite === "function" && typeof PartyLedger.bulkWrite === "function") {
+    await Promise.all([
+      GhausiaLot.bulkWrite(lotOps, { ordered: false }),
+      PartyLedger.bulkWrite(ledgerOps, { ordered: false }),
+    ]);
+  } else {
+    for (const op of lotOps) {
+      await GhausiaLot.updateOne(op.updateOne.filter, op.updateOne.update);
+    }
+    for (const op of ledgerOps) {
+      await PartyLedger.updateMany(op.updateMany.filter, op.updateMany.update);
+    }
   }
 }
 
@@ -301,7 +420,7 @@ function sendBillSaveError(res, error, fallbackMessage) {
     .json({ message: fallbackMessage, error: error?.message || "Unknown error" });
 }
 
-/** Upsert the Tally marker Payment for a finalized OwnerBill. */
+/** Upsert the Tally marker Payment for a finalized OwnerBill (atomic upsert prevents duplicate Tally rows). */
 async function upsertBillTallyPayment({ userId, bizId, bill, prevBill = null }) {
   const postSettled = toSafeNum(bill.totalPostBillSettled);
   const issuedNet =
@@ -322,7 +441,7 @@ async function upsertBillTallyPayment({ userId, bizId, bill, prevBill = null }) 
       ],
     });
   }
-  const existingTally = await Payment.findOneAndUpdate(
+  await Payment.findOneAndUpdate(
     {
       userId,
       businessOwnerId: bizId,
@@ -331,6 +450,9 @@ async function upsertBillTallyPayment({ userId, bizId, bill, prevBill = null }) 
     },
     {
       $set: {
+        userId,
+        businessOwnerId: bizId,
+        type: "Tally",
         amount: Number(bill.grandTotalBaqaya || 0),
         party: "Owner",
         date: bill.date,
@@ -341,23 +463,138 @@ async function upsertBillTallyPayment({ userId, bizId, bill, prevBill = null }) 
         note: tallyNote,
       },
     },
-    { new: true, runValidators: true },
+    { new: true, upsert: true, setDefaultsOnInsert: true, runValidators: true },
   );
-  if (!existingTally) {
-    await Payment.create({
+}
+
+/**
+ * Batch-sync per-lot `Paid -> Owner` settlement rows for all positive-amount lots in a finalized OwnerBill
+ * using 1 batch read + parallel/bulk writes instead of 3N serial round-trips.
+ */
+async function syncAllBillLotPaidSettlementPayments({ userId, bizId, bill }) {
+  const activePaidLotKeys = [];
+  const validItems = [];
+  for (const item of bill.lots || []) {
+    const itemAmt = Number(item.amount || 0);
+    if (itemAmt <= 0) continue;
+    const itemLotNo = formatLotLinkedKey(item);
+    if (!itemLotNo) continue;
+    activePaidLotKeys.push(itemLotNo);
+    validItems.push({ item, itemLotNo, itemAmt });
+  }
+  if (validItems.length === 0) return activePaidLotKeys;
+
+  if (typeof Payment.find === "function" && typeof Payment.bulkWrite === "function") {
+    const candidates = await Payment.find({
       userId,
       businessOwnerId: bizId,
-      type: "Tally",
-      amount: Number(bill.grandTotalBaqaya || 0),
+      type: "Paid",
       party: "Owner",
-      date: bill.date,
-      ownerBillId: bill._id,
-      billedInBillNo: bill.billNo,
-      billedInBookNo: bill.bookNo,
-      linkedLot: `Bill #${bill.billNo}`,
-      note: tallyNote,
+      linkedLot: { $in: activePaidLotKeys },
+      $or: [
+        { ownerBillId: bill._id },
+        {
+          ownerBillId: null,
+          $or: [{ billedInBillNo: null }, { billedInBillNo: "" }, { billedInBillNo: "none" }],
+          note: /^(Lot completed|Defective lot settled|Rework lot)/i,
+        },
+      ],
+    })
+      .sort({ createdAt: -1 })
+      .select("_id linkedLot ownerBillId amount date")
+      .lean();
+
+    const byBillAndLot = new Map();
+    const unlinkedByLot = new Map();
+    for (const c of candidates || []) {
+      const k = String(c.linkedLot || "");
+      if (String(c.ownerBillId || "") === String(bill._id)) {
+        if (!byBillAndLot.has(k)) byBillAndLot.set(k, c);
+      } else {
+        if (!unlinkedByLot.has(k)) unlinkedByLot.set(k, []);
+        unlinkedByLot.get(k).push(c);
+      }
+    }
+
+    const usedPaymentIds = new Set();
+    const payOps = [];
+    const defaultDate = toIsoDateString(bill.date) || toIsoDateString(new Date());
+
+    for (const { item, itemLotNo, itemAmt } of validItems) {
+      const nextNote = item.note
+        ? `Lot ${itemLotNo} billed to owner (Bill #${bill.billNo}) — ${item.note}`
+        : `Lot ${itemLotNo} billed to owner (Bill #${bill.billNo}, Book ${bill.bookNo}) — Design: ${item.designNo || "—"}, Qty: ${item.quantity || 0}`;
+
+      let match = byBillAndLot.get(itemLotNo);
+      if (match && usedPaymentIds.has(String(match._id))) match = null;
+      if (!match) {
+        const pool = unlinkedByLot.get(itemLotNo) || [];
+        match = pool.find(
+          (c) => !usedPaymentIds.has(String(c._id)) && Number(c.amount) === itemAmt,
+        );
+      }
+
+      if (match) {
+        usedPaymentIds.add(String(match._id));
+        const nextDate = toIsoDateString(bill.date) || match.date || defaultDate;
+        const parsedDate = parseDateValue(nextDate);
+        payOps.push({
+          updateOne: {
+            filter: { _id: match._id },
+            update: {
+              $set: {
+                amount: itemAmt,
+                date: nextDate,
+                ...(parsedDate && !Number.isNaN(parsedDate.getTime()) ? { dateObj: parsedDate } : {}),
+                ownerBillId: bill._id,
+                billedInBillNo: bill.billNo,
+                billedInBookNo: bill.bookNo,
+                note: nextNote,
+              },
+            },
+          },
+        });
+      } else {
+        const parsedDate = parseDateValue(defaultDate);
+        payOps.push({
+          insertOne: {
+            document: {
+              userId,
+              businessOwnerId: bizId,
+              type: "Paid",
+              party: "Owner",
+              amount: itemAmt,
+              date: defaultDate,
+              ...(parsedDate && !Number.isNaN(parsedDate.getTime()) ? { dateObj: parsedDate } : {}),
+              linkedLot: itemLotNo,
+              ownerBillId: bill._id,
+              billedInBillNo: bill.billNo,
+              billedInBookNo: bill.bookNo,
+              hasReceipt: false,
+              note: nextNote,
+            },
+          },
+        });
+      }
+    }
+
+    if (payOps.length > 0) {
+      await Payment.bulkWrite(payOps, { ordered: false });
+    }
+    return activePaidLotKeys;
+  }
+
+  for (const { item, itemLotNo, itemAmt } of validItems) {
+    await syncPerLotPaidSettlementPayment({
+      userId,
+      bizId,
+      bill,
+      item,
+      itemLotNo,
+      itemAmt,
     });
   }
+  return activePaidLotKeys;
 }
 
 /**
@@ -1113,9 +1350,10 @@ router.get("/:id", async (req, res) => {
 
 // 3. Create new bill
 router.post("/", async (req, res) => {
+  if (!requireAdminUser(req, res)) return undefined;
+  const userId = getDataOwnerId(req.user);
+  return withOwnerBillLock(userId, async () => {
   try {
-    if (!requireAdminUser(req, res)) return;
-    const userId = getDataOwnerId(req.user);
     const bizId = req.businessOwnerId || req.body.businessOwnerId;
 
     if (!bizId) {
@@ -1184,23 +1422,13 @@ router.post("/", async (req, res) => {
       console.warn("Could not link payments on bill save:", payErr.message);
     }
 
-    // 3. Record each lot billed to Owner in the Payments ledger
+    // 3. Record each lot billed to Owner in the Payments ledger (batched)
     try {
-      for (const item of saved.lots || []) {
-        const itemAmt = Number(item.amount || 0);
-        if (itemAmt <= 0) continue;
-        const itemLotNo = formatLotLinkedKey(item);
-        if (!itemLotNo) continue;
-
-        await syncPerLotPaidSettlementPayment({
-          userId,
-          bizId,
-          bill: saved,
-          item,
-          itemLotNo,
-          itemAmt,
-        });
-      }
+      await syncAllBillLotPaidSettlementPayments({
+        userId,
+        bizId,
+        bill: saved,
+      });
     } catch (lotPayErr) {
       console.warn(
         "Could not create lot payment records for bill:",
@@ -1264,16 +1492,18 @@ router.post("/", async (req, res) => {
   } catch (error) {
     return sendBillSaveError(res, error, "Error creating owner bill");
   }
+  });
 });
 
 // 4. Update bill
 router.patch("/:id", async (req, res) => {
+  if (!requireAdminUser(req, res)) return undefined;
+  if (!isValidObjectId(req.params.id)) {
+    return res.status(400).json({ message: "Invalid bill id" });
+  }
+  const userId = getDataOwnerId(req.user);
+  return withOwnerBillLock(userId, async () => {
   try {
-    if (!requireAdminUser(req, res)) return;
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ message: "Invalid bill id" });
-    }
-    const userId = getDataOwnerId(req.user);
     const bizFilter = req.businessOwnerId
       ? { businessOwnerId: req.businessOwnerId }
       : {};
@@ -1408,24 +1638,12 @@ router.patch("/:id", async (req, res) => {
         userId,
       );
 
-      // Sync Paid lot settlement rows for this bill (scoped cleanly with isRework via formatLotLinkedKey)
-      const activePaidLotKeys = [];
-      for (const item of bill.lots || []) {
-        const itemAmt = Number(item.amount || 0);
-        if (itemAmt <= 0) continue;
-        const itemLotNo = formatLotLinkedKey(item);
-        if (!itemLotNo) continue;
-        activePaidLotKeys.push(itemLotNo);
-
-        await syncPerLotPaidSettlementPayment({
-          userId,
-          bizId: bill.businessOwnerId,
-          bill,
-          item,
-          itemLotNo,
-          itemAmt,
-        });
-      }
+      // Sync Paid lot settlement rows for this bill (batched; scoped cleanly with isRework via formatLotLinkedKey)
+      const activePaidLotKeys = await syncAllBillLotPaidSettlementPayments({
+        userId,
+        bizId: bill.businessOwnerId,
+        bill,
+      });
 
       // Remove Paid rows for lots that were removed from this bill
       await Payment.deleteMany({
@@ -1521,16 +1739,18 @@ router.patch("/:id", async (req, res) => {
   } catch (error) {
     return sendBillSaveError(res, error, "Error updating bill");
   }
+  });
 });
 
 // 4b. Attach a post-bill cash payment (existing or new) or claim directly onto a finalized OwnerBill
 router.post("/:id/settlements", async (req, res) => {
+  if (!requireAdminUser(req, res)) return undefined;
+  if (!isValidObjectId(req.params.id)) {
+    return res.status(400).json({ message: "Invalid bill id" });
+  }
+  const userId = getDataOwnerId(req.user);
+  return withOwnerBillLock(userId, async () => {
   try {
-    if (!requireAdminUser(req, res)) return;
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ message: "Invalid bill id" });
-    }
-    const userId = getDataOwnerId(req.user);
     const bizFilter = req.businessOwnerId
       ? { businessOwnerId: req.businessOwnerId }
       : {};
@@ -1557,6 +1777,15 @@ router.post("/:id/settlements", async (req, res) => {
     const rawDate = String(req.body?.date || "").trim();
     const rawNote = String(req.body?.note || "").trim();
     const rawAmount = toSafeNum(req.body?.amount);
+
+    // Short 6-second duplicate-settlement fingerprint guard for manual cash / claim double-taps
+    if (!incomingPaymentId && rawAmount > 0) {
+      const fpKey = `${String(prevBill._id)}:${kind}:${rawAmount}:${rawDate}:${rawNote}`;
+      const prevHit = recentSettlementFingerprints.get(fpKey);
+      if (prevHit && prevHit.expiresAt > Date.now()) {
+        return res.json(prevHit.payload);
+      }
+    }
 
     let linkedOrCreatedPay = null;
     let newEntry = null;
@@ -1758,24 +1987,40 @@ router.post("/:id/settlements", async (req, res) => {
       adminOnly: true,
     });
 
-    res.json({
+    const responsePayload = {
       bill: normalize(updatedBill),
       payment: linkedOrCreatedPay ? normalize(linkedOrCreatedPay) : null,
       cascadedBillNos,
-    });
+    };
+    if (!incomingPaymentId && rawAmount > 0) {
+      const fpKey = `${String(prevBill._id)}:${kind}:${rawAmount}:${rawDate}:${rawNote}`;
+      recentSettlementFingerprints.set(fpKey, {
+        payload: responsePayload,
+        expiresAt: Date.now() + 6000,
+      });
+      if (recentSettlementFingerprints.size > 200) {
+        const nowTs = Date.now();
+        for (const [k, v] of recentSettlementFingerprints) {
+          if (v.expiresAt <= nowTs) recentSettlementFingerprints.delete(k);
+        }
+      }
+    }
+    res.json(responsePayload);
   } catch (error) {
     return sendBillSaveError(res, error, "Error settling against bill");
   }
+  });
 });
 
 // 5. Delete bill (safely unlinks pre-existing Received payments without deleting them)
 router.delete("/:id", async (req, res) => {
+  if (!requireAdminUser(req, res)) return undefined;
+  if (!isValidObjectId(req.params.id)) {
+    return res.status(400).json({ message: "Invalid bill id" });
+  }
+  const userId = getDataOwnerId(req.user);
+  return withOwnerBillLock(userId, async () => {
   try {
-    if (!requireAdminUser(req, res)) return;
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ message: "Invalid bill id" });
-    }
-    const userId = getDataOwnerId(req.user);
     const bizFilter = req.businessOwnerId
       ? { businessOwnerId: req.businessOwnerId }
       : {};
@@ -1830,6 +2075,7 @@ router.delete("/:id", async (req, res) => {
       .status(500)
       .json({ message: "Error deleting bill", error: error.message });
   }
+  });
 });
 
 module.exports = router;

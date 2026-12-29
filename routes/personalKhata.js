@@ -102,10 +102,19 @@ router.get("/", async (req, res) => {
 
     if (!doc) {
       const initial = defaultKhataState();
-      doc = await PersonalKhata.create({
-        userId: req.user._id,
-        ...initial,
-      });
+      if (typeof PersonalKhata.findOneAndUpdate === "function") {
+        const q = PersonalKhata.findOneAndUpdate(
+          { userId: req.user._id },
+          { $setOnInsert: { userId: req.user._id, ...initial } },
+          { new: true, upsert: true, lean: true },
+        );
+        doc = q && typeof q.lean === "function" ? await q.lean() : await q;
+      } else {
+        doc = await PersonalKhata.create({
+          userId: req.user._id,
+          ...initial,
+        });
+      }
     }
 
     res.json(toResponse(doc));
@@ -139,7 +148,7 @@ router.put("/", async (req, res) => {
     }
     console.log(`[Personal Khata] Saving for user ${req.user._id} | Businesses: ${payload.businesses.length} | Contacts: ${payload.contacts.length} | Entries: ${payload.entries.length}`);
 
-    const doc = await PersonalKhata.findOneAndUpdate(
+    let updateQuery = PersonalKhata.findOneAndUpdate(
       { userId: req.user._id },
       {
         $set: payload,
@@ -148,12 +157,34 @@ router.put("/", async (req, res) => {
         new: true,
         upsert: true,
         setDefaultsOnInsert: true,
+        projection: "activeBusinessId updatedAt",
+        lean: true,
       },
     );
+    if (updateQuery && typeof updateQuery.select === "function") {
+      updateQuery = updateQuery.select("activeBusinessId updatedAt");
+    }
+    if (updateQuery && typeof updateQuery.lean === "function") {
+      updateQuery = updateQuery.lean();
+    }
+    const doc = await updateQuery;
 
     emitOrgChange(req, "personal_khata", { targetUserId: String(req.user._id) });
 
-    res.json(toResponse(doc));
+    if (String(req.query?.ackOnly || "") === "1") {
+      return res.json({
+        activeBusinessId: doc?.activeBusinessId ?? payload.activeBusinessId,
+        updatedAt: doc?.updatedAt,
+      });
+    }
+
+    res.json(
+      toResponse({
+        ...payload,
+        activeBusinessId: doc?.activeBusinessId ?? payload.activeBusinessId,
+        updatedAt: doc?.updatedAt,
+      }),
+    );
   } catch (error) {
     const status = error?.statusCode === 400 ? 400 : 500;
     res

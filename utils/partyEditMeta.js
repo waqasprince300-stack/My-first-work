@@ -14,14 +14,19 @@ function syncPartyEditMediaFlagsOnWrite(
   if (Object.prototype.hasOwnProperty.call(patchObj, "receipt")) {
     patchObj.hasReceipt = hasNonEmptyString(patchObj.receipt);
   } else if (fillDefaults) {
-    patchObj.hasReceipt = existingDoc ? hasNonEmptyString(existingDoc.receipt) : false;
+    patchObj.hasReceipt = existingDoc
+      ? Boolean(existingDoc.hasReceipt || hasNonEmptyString(existingDoc.receipt))
+      : false;
   }
 
   if (Object.prototype.hasOwnProperty.call(patchObj, "partyVoiceNote")) {
     patchObj.hasPartyVoiceNote = hasNonEmptyString(patchObj.partyVoiceNote);
   } else if (fillDefaults) {
     patchObj.hasPartyVoiceNote = existingDoc
-      ? hasNonEmptyString(existingDoc.partyVoiceNote)
+      ? Boolean(
+          existingDoc.hasPartyVoiceNote ||
+            hasNonEmptyString(existingDoc.partyVoiceNote),
+        )
       : false;
   }
 
@@ -29,7 +34,10 @@ function syncPartyEditMediaFlagsOnWrite(
     patchObj.hasAdminVoiceNote = hasNonEmptyString(patchObj.adminVoiceNote);
   } else if (fillDefaults) {
     patchObj.hasAdminVoiceNote = existingDoc
-      ? hasNonEmptyString(existingDoc.adminVoiceNote)
+      ? Boolean(
+          existingDoc.hasAdminVoiceNote ||
+            hasNonEmptyString(existingDoc.adminVoiceNote),
+        )
       : false;
   }
 
@@ -38,10 +46,11 @@ function syncPartyEditMediaFlagsOnWrite(
       ? patchObj.lotImages.length
       : 0;
   } else if (fillDefaults) {
-    patchObj.lotImagesCount =
-      existingDoc && Array.isArray(existingDoc.lotImages)
+    patchObj.lotImagesCount = existingDoc
+      ? Array.isArray(existingDoc.lotImages)
         ? existingDoc.lotImages.length
-        : 0;
+        : Number(existingDoc.lotImagesCount) || 0
+      : 0;
   }
 
   return patchObj;

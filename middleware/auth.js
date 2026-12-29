@@ -1,5 +1,7 @@
 const jwt = require("jsonwebtoken");
+const mongoose = require("mongoose");
 const User = require("../models/User");
+const BusinessOwner = require("../models/BusinessOwner");
 
 const AUTH_USER_FIELDS = [
   "name",
@@ -17,6 +19,11 @@ const AUTH_USER_FIELDS = [
 
 const { getJwtSecret } = require("../utils/jwt");
 
+/** Coalesce concurrent identical owner-approval checks within a 2s window on slow networks. */
+const ownerApprovalCache = new Map();
+const ownerApprovalInFlight = new Map();
+const OWNER_APPROVAL_TTL_MS = 2000;
+
 /** Load the latest user state straight from MongoDB so multi-process deployments enforce instant disables/party reassignments. */
 const fetchFreshAuthUser = async (userId) => {
   const idStr = String(userId || "").trim();
@@ -28,8 +35,30 @@ const isOwnerAdminApproved = async (user) => {
   if (!user || user.role !== "party") return true;
   const ownerId = user.ownerId || user.approvedBy;
   if (!ownerId) return false;
-  const owner = await User.findById(String(ownerId).trim()).select("status").lean();
-  return Boolean(owner && owner.status === "approved");
+  const ownerKey = String(ownerId).trim();
+  const cached = ownerApprovalCache.get(ownerKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.approved;
+  }
+  if (ownerApprovalInFlight.has(ownerKey)) {
+    return ownerApprovalInFlight.get(ownerKey);
+  }
+  const promise = User.findById(ownerKey)
+    .select("status")
+    .lean()
+    .then((owner) => {
+      const approved = Boolean(owner && owner.status === "approved");
+      ownerApprovalCache.set(ownerKey, {
+        approved,
+        expiresAt: Date.now() + OWNER_APPROVAL_TTL_MS,
+      });
+      return approved;
+    })
+    .finally(() => {
+      ownerApprovalInFlight.delete(ownerKey);
+    });
+  ownerApprovalInFlight.set(ownerKey, promise);
+  return promise;
 };
 
 const authenticate = async (req, res, next) => {
@@ -42,6 +71,24 @@ const authenticate = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, getJwtSecret());
+
+    // Prefetch requested BusinessOwner in parallel with User lookup to save 1 full Atlas round-trip!
+    const rawRequestedOwnerId = String(
+      req.headers["x-business-owner-id"] || req.query?.businessOwnerId || "",
+    ).trim();
+    if (
+      rawRequestedOwnerId &&
+      mongoose.Types.ObjectId.isValid(rawRequestedOwnerId) &&
+      typeof BusinessOwner.findById === "function"
+    ) {
+      req._prefetchedBizOwnerId = rawRequestedOwnerId;
+      req._prefetchedBizOwnerPromise = Promise.resolve(
+        BusinessOwner.findById(rawRequestedOwnerId)
+          .select("_id userId status deletedAt")
+          .lean(),
+      ).catch(() => null);
+    }
+
     const user = await fetchFreshAuthUser(decoded.id);
 
     if (!user) {
@@ -114,8 +161,14 @@ const requireBusinessPortalUser = (req, res, next) => {
 /** @deprecated Use requireTenantAdmin */
 const requireAdmin = requireTenantAdmin;
 
-/** Legacy export retained as a no-op since auth lookups bypass per-process TTL caching. */
-const invalidateAuthUserCache = () => {};
+/** Invalidate short owner-approval micro-cache immediately when an admin status changes. */
+const invalidateAuthUserCache = (userId) => {
+  if (userId) {
+    ownerApprovalCache.delete(String(userId).trim());
+  } else {
+    ownerApprovalCache.clear();
+  }
+};
 
 module.exports = authenticate;
 module.exports.requireApproved = requireApproved;

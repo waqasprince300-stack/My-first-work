@@ -93,7 +93,6 @@ router.get("/:id", async (req, res) => {
     if (!party) {
       return res.status(404).json({ message: "Party not found" });
     }
-    require("../utils/requestCache").clearCache("bootstrap");
     res.json(isParty(req.user) ? sanitizePartyForParty(party) : party);
   } catch (error) {
     res
@@ -194,11 +193,17 @@ router.delete("/:id", async (req, res) => {
       return res.status(400).json({ message: "Party is already in trash" });
     }
 
-    // Soft delete: set deletedAt and append suffix to name to avoid unique constraint issues if recreated
+    // Atomic soft delete: set deletedAt and append suffix only once even under double-tap concurrency
+    const cleanBaseName = String(party.name || "").replace(/(?: \(Deleted \d+\))+$/, "");
     const deletedSuffix = ` (Deleted ${Date.now()})`;
-    party.deletedAt = new Date();
-    party.name = party.name + deletedSuffix;
-    await party.save();
+    const trashedParty = await Party.findOneAndUpdate(
+      { _id: party._id, userId, deletedAt: null },
+      { $set: { deletedAt: new Date(), name: cleanBaseName + deletedSuffix } },
+      { new: true },
+    );
+    if (!trashedParty) {
+      return res.status(400).json({ message: "Party is already in trash" });
+    }
 
     const User = require("../models/User");
     const { invalidateAuthUserCache } = require("../middleware/auth");
@@ -216,7 +221,7 @@ router.delete("/:id", async (req, res) => {
     }
     require("../utils/requestCache").clearCache("bootstrap");
 
-    res.json({ message: "Party moved to trash successfully", party });
+    res.json({ message: "Party moved to trash successfully", party: trashedParty });
   } catch (error) {
     res
       .status(500)
@@ -239,9 +244,17 @@ router.post("/:id/restore", async (req, res) => {
       return res.status(404).json({ message: "Party not found in trash" });
     }
 
+    const restoredName = String(party.name || "").replace(/(?: \(Deleted \d+\))+$/, "");
+    const restoredParty = await Party.findOneAndUpdate(
+      { _id: party._id, userId, deletedAt: { $ne: null } },
+      { $set: { deletedAt: null, name: restoredName } },
+      { new: true },
+    );
+    if (!restoredParty) {
+      return res.status(404).json({ message: "Party not found in trash" });
+    }
     party.deletedAt = null;
-    party.name = party.name.replace(/ \(Deleted \d+\)$/, "");
-    await party.save();
+    party.name = restoredName;
 
     const User = require("../models/User");
     const { invalidateAuthUserCache } = require("../middleware/auth");

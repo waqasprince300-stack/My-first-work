@@ -309,7 +309,10 @@ router.post("/", async (req, res) => {
       businessOwnerId: req.businessOwnerId,
     });
     const saved = await payment.save();
-    res.status(201).json(normalize(saved));
+    const savedSlim = normalize(saved);
+    savedSlim.hasReceipt = Boolean(savedSlim.hasReceipt || savedSlim.receipt);
+    delete savedSlim.receipt;
+    res.status(201).json(savedSlim);
     const paymentObj = saved.toObject ? saved.toObject() : saved;
     const partyLabel = String(paymentObj.party || "")
       .trim()
@@ -377,15 +380,33 @@ router.patch("/:id", async (req, res) => {
         });
       }
     }
-    const payment = await Payment.findOneAndUpdate(
+    let payUpdateQuery = Payment.findOneAndUpdate(
       filter,
       data,
-      { new: true, runValidators: true },
+      {
+        new: true,
+        runValidators: true,
+        projection: "-receipt",
+        lean: true,
+      },
     );
+    if (payUpdateQuery && typeof payUpdateQuery.select === "function") {
+      payUpdateQuery = payUpdateQuery.select("-receipt");
+    }
+    if (payUpdateQuery && typeof payUpdateQuery.lean === "function") {
+      payUpdateQuery = payUpdateQuery.lean();
+    }
+    const payment = await payUpdateQuery;
     if (!payment) {
       return res.status(404).json({ message: "Payment not found" });
     }
-    res.json(normalize(payment));
+    if (typeof payment.hasReceipt !== "boolean" && typeof Payment.find === "function") {
+      const slipIds = await resolvePaymentReceiptFlags([payment]);
+      payment.hasReceipt = slipIds.has(String(payment._id));
+    }
+    const updatedSlim = normalize(payment);
+    delete updatedSlim.receipt;
+    res.json(updatedSlim);
     const paymentObj = payment.toObject ? payment.toObject() : payment;
     const partyLabel = String(paymentObj.party || "").trim().toLowerCase();
     const isPartyPayment = Boolean(partyLabel && partyLabel !== "owner" && paymentObj.partyId);
