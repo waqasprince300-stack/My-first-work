@@ -406,6 +406,9 @@ router.get("/", async (req, res) => {
         pagination.limit,
       );
     }
+    if (query && typeof query.batchSize === "function") {
+      query = query.batchSize(5000);
+    }
     const partyEdits = await query.lean();
     const withMeta = await attachPartyEditImageMeta(filter, partyEdits);
     res.json(

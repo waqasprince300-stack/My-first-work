@@ -293,7 +293,7 @@ async function calculatePartyMotivation({ partyId, partyName, ownerId, isAdminVi
     return { messages: [], stats: {} };
   }
 
-  const lots = await GhausiaLot.find({
+  let singleLotsQ = GhausiaLot.find({
     ...lotFilter,
     createdAt: { $gte: since },
   })
@@ -302,8 +302,11 @@ async function calculatePartyMotivation({ partyId, partyName, ownerId, isAdminVi
         ? "status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt billAmount"
         : "status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt",
     )
-    .sort({ createdAt: -1 })
-    .lean();
+    .sort({ createdAt: -1 });
+  if (singleLotsQ && typeof singleLotsQ.batchSize === "function") {
+    singleLotsQ = singleLotsQ.batchSize(2000);
+  }
+  const lots = await singleLotsQ.lean();
 
   return computePartyMotivationFromLots({ lots, now, isAdminView });
 }
@@ -317,13 +320,16 @@ async function calculateAllPartiesMotivation({ ownerId, parties }) {
 
   const since = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
   const now = new Date();
-  const allLots = await GhausiaLot.find({
+  let allLotsQ = GhausiaLot.find({
     userId: ownerId,
     createdAt: { $gte: since },
   })
     .select("partyId partyName status createdAt allotDate receivedDate completionApprovedAt receivedBackDate updatedAt billAmount")
-    .sort({ createdAt: -1 })
-    .lean();
+    .sort({ createdAt: -1 });
+  if (allLotsQ && typeof allLotsQ.batchSize === "function") {
+    allLotsQ = allLotsQ.batchSize(5000);
+  }
+  const allLots = await allLotsQ.lean();
 
   const lotsByPartyId = new Map();
   const unlinkedLotsByName = new Map();

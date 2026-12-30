@@ -727,7 +727,11 @@ router.get("/", async (req, res) => {
       );
     }
 
-    const lots = await GhausiaLot.find(filter).sort(sort).lean();
+    let lotsQuery = GhausiaLot.find(filter).sort(sort);
+    if (lotsQuery && typeof lotsQuery.batchSize === "function") {
+      lotsQuery = lotsQuery.batchSize(5000);
+    }
+    const lots = await lotsQuery.lean();
     res.json(
       isParty(req.user) ? lots.map(stripPrivateLotFieldsForParty) : lots,
     );
@@ -835,38 +839,39 @@ router.post("/:id/approve-completion", async (req, res) => {
     }
 
     // Never put the same path (businessOwnerId) in both $set and $setOnInsert — MongoDB rejects conflicting operators
-    await PartyEdit.findOneAndUpdate(
-      peDoc
-        ? { _id: peDoc._id }
-        : {
-          lotId: lotIdStr,
-          userId,
-          businessOwnerId: approvedLot.businessOwnerId,
+    await Promise.all([
+      PartyEdit.findOneAndUpdate(
+        peDoc
+          ? { _id: peDoc._id }
+          : {
+            lotId: lotIdStr,
+            userId,
+            businessOwnerId: approvedLot.businessOwnerId,
+          },
+        {
+          $set: {
+            businessOwnerId: approvedLot.businessOwnerId,
+            overrideStatus: "Completed",
+            completeDate: peDoc?.completeDate || approvedLot.receivedBackDate || partySubmittedAnchor,
+          },
+          $setOnInsert: {
+            lotId: lotIdStr,
+            userId,
+            hasReceipt: false,
+            hasPartyVoiceNote: false,
+            hasAdminVoiceNote: false,
+            lotImagesCount: 0,
+          },
+          $unset: { pendingRevision: "" },
         },
-      {
-        $set: {
-          businessOwnerId: approvedLot.businessOwnerId,
-          overrideStatus: "Completed",
-          completeDate: peDoc?.completeDate || approvedLot.receivedBackDate || partySubmittedAnchor,
-        },
-        $setOnInsert: {
-          lotId: lotIdStr,
-          userId,
-          hasReceipt: false,
-          hasPartyVoiceNote: false,
-          hasAdminVoiceNote: false,
-          lotImagesCount: 0,
-        },
-        $unset: { pendingRevision: "" },
-      },
-      { upsert: true, new: true, runValidators: true },
-    );
-
-    await syncPartyLedgerForLot(
-      approvedLot.toObject({ virtuals: true }),
-      userId,
-      approvedLot.businessOwnerId,
-    );
+        { upsert: true, new: true, runValidators: true },
+      ),
+      syncPartyLedgerForLot(
+        approvedLot.toObject({ virtuals: true }),
+        userId,
+        approvedLot.businessOwnerId,
+      ),
+    ]);
     emitOrgChange(req, "lot", {
       lotId: String(approvedLot._id),
       action: "lot_approved",

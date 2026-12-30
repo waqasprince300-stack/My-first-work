@@ -53,6 +53,50 @@ const serialize = (doc) => {
   };
 };
 
+function buildActiveBroadcastQuery(user) {
+  const ownerId = getDataOwnerId(user);
+  const partyId = user.partyId || null;
+  const query = {
+    ownerId,
+    isActive: true,
+  };
+  const timeCondition = {
+    $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+  };
+  if (isParty(user)) {
+    const partyTargets = [{ targetPartyId: "all" }];
+    if (partyId) {
+      partyTargets.push({ targetPartyId: String(partyId) });
+    }
+    query.$and = [timeCondition, { $or: partyTargets }];
+  } else {
+    query.$or = timeCondition.$or;
+  }
+  return query;
+}
+
+/** GET /notifications/bundle — combined notifications + unreadCount + activeBroadcasts in 1 HTTP round-trip */
+router.get("/bundle", requireBusinessPortalUser, async (req, res) => {
+  try {
+    const userId = req.user._id;
+    const bcastQuery = buildActiveBroadcastQuery(req.user);
+    const [rows, count, active] = await Promise.all([
+      Notification.find({ userId }).sort({ createdAt: -1 }).limit(50).lean(),
+      Notification.countDocuments({ userId, readAt: null }),
+      Announcement.find(bcastQuery).sort({ createdAt: -1 }).lean(),
+    ]);
+    res.json({
+      notifications: rows.map((r) => ({ ...r, id: String(r._id) })),
+      unreadCount: Number(count) || 0,
+      activeBroadcasts: active.map(serialize),
+    });
+  } catch (error) {
+    res
+      .status(500)
+      .json({ message: "Error fetching notifications bundle", error: error.message });
+  }
+});
+
 /** GET /notifications — newest first, max 50 */
 router.get("/", requireBusinessPortalUser, async (req, res) => {
   try {
@@ -303,33 +347,7 @@ router.post("/broadcast", async (req, res) => {
 /** GET /notifications/active-broadcasts */
 router.get("/active-broadcasts", requireBusinessPortalUser, async (req, res) => {
   try {
-    const ownerId = getDataOwnerId(req.user);
-    // User might be a party, check if they are the target
-    const partyId = req.user.partyId || null;
-    
-    // Find active announcements for this org
-    const query = {
-      ownerId,
-      isActive: true,
-    };
-
-    const timeCondition = {
-      $or: [
-        { expiresAt: null },
-        { expiresAt: { $gt: new Date() } }
-      ]
-    };
-
-    if (isParty(req.user)) {
-      const partyTargets = [{ targetPartyId: "all" }];
-      if (partyId) {
-        partyTargets.push({ targetPartyId: String(partyId) });
-      }
-      query.$and = [timeCondition, { $or: partyTargets }];
-    } else {
-      query.$or = timeCondition.$or;
-    }
-
+    const query = buildActiveBroadcastQuery(req.user);
     const active = await Announcement.find(query).sort({ createdAt: -1 }).lean();
     res.json(active.map(serialize));
   } catch (error) {

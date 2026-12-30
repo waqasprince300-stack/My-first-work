@@ -1127,14 +1127,16 @@ router.get("/", async (req, res) => {
       filter.businessOwnerId = bizId;
     }
 
+    let billsQuery = OwnerBill.find(filter).sort({
+      bookNo: -1,
+      billNo: -1,
+      createdAt: -1,
+    });
+    if (billsQuery && typeof billsQuery.batchSize === "function") {
+      billsQuery = billsQuery.batchSize(1000);
+    }
     const [bills, legacyPayments] = await Promise.all([
-      OwnerBill.find(filter)
-        .sort({
-          bookNo: -1,
-          billNo: -1,
-          createdAt: -1,
-        })
-        .lean(),
+      billsQuery.lean(),
       Payment.find({
         userId,
         ...(bizId ? { businessOwnerId: bizId } : {}),

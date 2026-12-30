@@ -241,10 +241,11 @@ router.get("/", async (req, res) => {
       );
     }
 
-    const payments = await Payment.find(filter)
-      .select(listSelect)
-      .sort(sort)
-      .lean();
+    let listQuery = Payment.find(filter).select(listSelect).sort(sort);
+    if (listQuery && typeof listQuery.batchSize === "function") {
+      listQuery = listQuery.batchSize(5000);
+    }
+    const payments = await listQuery.lean();
     const slipIds = await resolvePaymentReceiptFlags(payments);
     res.json(
       payments.map((doc) => {

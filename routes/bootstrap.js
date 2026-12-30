@@ -28,6 +28,8 @@ const mapPayment = (doc) => ({ ...doc, id: String(doc._id) });
 const mapOwner = (doc) => ({ ...doc, id: String(doc._id) });
 const mapPartyEdit = (doc) => ({ ...doc, id: String(doc._id) });
 const mapOwnerBill = (doc) => ({ ...doc, id: String(doc._id) });
+const withBatch = (q, size = 5000) =>
+  q && typeof q.batchSize === "function" ? q.batchSize(size) : q;
 
 const ghausiaLotsFilter = (req, { scopeAll, partyScopeAll }) => {
   if (partyScopeAll && isParty(req.user)) {
@@ -96,7 +98,7 @@ async function fetchPartyEdits(
     ...(allowedLotIds !== null ? { lotId: { $in: allowedLotIds } } : {}),
   };
 
-  let query = PartyEdit.find(filter).sort({ createdAt: -1 });
+  let query = withBatch(PartyEdit.find(filter).sort({ createdAt: -1 }));
   if (receiptSelect) query = query.select(receiptSelect);
   const rows = await query.lean();
 
@@ -142,10 +144,11 @@ function attachOwnerNames(lots, ownerNameMap) {
 async function fetchPayments(req, opts) {
   const filter = paymentsFilter(req, opts);
   // Slip images are excluded here (loaded lazily via GET /payments/:id); hasReceipt flags presence.
-  const rows = await Payment.find(filter)
-    .select("-receipt")
-    .sort({ createdAt: -1 })
-    .lean();
+  const rows = await withBatch(
+    Payment.find(filter)
+      .select("-receipt")
+      .sort({ createdAt: -1 }),
+  ).lean();
   const slipIds = await resolvePaymentReceiptFlags(rows);
   return rows.map((doc) => ({
     ...mapPayment(doc),
@@ -208,11 +211,11 @@ router.get("/", async (req, res) => {
           await Promise.all([
             ownersPromise,
             Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
-            GhausiaLot.find(
-              ghausiaLotsFilter(req, { scopeAll: false, partyScopeAll: false }),
-            )
-              .sort({ receivedDate: -1 })
-              .lean(),
+            withBatch(
+              GhausiaLot.find(
+                ghausiaLotsFilter(req, { scopeAll: false, partyScopeAll: false }),
+              ).sort({ receivedDate: -1 }),
+            ).lean(),
             fetchPayments(req, { scopeAll: false, partyScopeAll: false }),
             fetchPartyEdits(
               req,
@@ -246,20 +249,20 @@ router.get("/", async (req, res) => {
       ] = await Promise.all([
         ownersPromise,
         Party.find({ userId, deletedAt: null }).sort({ name: 1 }).lean(),
-        GhausiaLot.find(
-          ghausiaLotsFilter(req, { scopeAll: true, partyScopeAll: false }),
-        )
-          .sort({ receivedDate: -1 })
-          .lean(),
+        withBatch(
+          GhausiaLot.find(
+            ghausiaLotsFilter(req, { scopeAll: true, partyScopeAll: false }),
+          ).sort({ receivedDate: -1 }),
+        ).lean(),
         fetchPayments(req, { scopeAll: true, partyScopeAll: false }),
         fetchPartyEdits(
           req,
           { scopeAll: true, partyScopeAll: false },
           receiptSelect,
         ),
-        OwnerBill.find({ userId })
-          .sort({ bookNo: -1, billNo: -1, createdAt: -1 })
-          .lean(),
+        withBatch(
+          OwnerBill.find({ userId }).sort({ bookNo: -1, billNo: -1, createdAt: -1 }),
+        ).lean(),
       ]);
 
       const ownerNameMap = new Map(
@@ -297,13 +300,17 @@ router.get("/", async (req, res) => {
 
       const [crossLotsRaw, tenantOwners, rawParties, partyCrossPayments] =
         await Promise.all([
-          GhausiaLot.find(getPartyAllBusinessLotsFilter(req.user))
-            .sort({ receivedDate: -1 })
-            .lean(),
+          withBatch(
+            GhausiaLot.find(getPartyAllBusinessLotsFilter(req.user)).sort({
+              receivedDate: -1,
+            }),
+          ).lean(),
           BusinessOwner.find({
             userId: getDataOwnerId(req.user),
             deletedAt: null,
-          }).lean(),
+          })
+            .select("_id name")
+            .lean(),
           partyDocPromise,
           fetchPayments(req, { scopeAll: false, partyScopeAll: true }),
         ]);

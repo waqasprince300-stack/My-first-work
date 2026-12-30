@@ -30,7 +30,7 @@ router.get("/", async (req, res) => {
     })
       .sort({ calculationDate: -1 })
       .lean();
-    res.json(calculations);
+    res.json(calculations.map((c) => ({ ...c, id: String(c._id) })));
   } catch (error) {
     res
       .status(500)

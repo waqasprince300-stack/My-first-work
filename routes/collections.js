@@ -30,7 +30,7 @@ router.get("/", async (req, res) => {
     })
       .sort({ date: -1 })
       .lean();
-    res.json(collections);
+    res.json(collections.map((c) => ({ ...c, id: String(c._id) })));
   } catch (error) {
     res
       .status(500)
@@ -50,7 +50,7 @@ router.get("/:id", async (req, res) => {
     if (!collection) {
       return res.status(404).json({ message: "Collection not found" });
     }
-    res.json(collection);
+    res.json({ ...collection, id: String(collection._id) });
   } catch (error) {
     res
       .status(500)
@@ -92,7 +92,7 @@ router.patch("/:id", async (req, res) => {
     if (!collection) {
       return res.status(404).json({ message: "Collection not found" });
     }
-    res.json(collection);
+    res.json({ ...collection, id: String(collection._id) });
   } catch (error) {
     res
       .status(400)
