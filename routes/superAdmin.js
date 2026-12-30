@@ -24,7 +24,7 @@ const router = express.Router();
 router.param("id", validateObjectIdParam);
 
 const SAFE_USER_PROJECTION =
-  "-password -passwordResetToken -passwordResetExpires";
+  "-password -passwordResetToken -passwordResetExpires -knownDevices -pushSubscriptions";
 
 /** Aggregate document counts grouped by an ObjectId field into a string-keyed Map. */
 async function countByField(Model, field, adminObjectIds, extraMatch = {}) {

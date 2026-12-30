@@ -194,8 +194,10 @@ router.get("/summary", async (req, res) => {
         billableCount,
         completedTotal: isPartyUser ? 0 : completedTotal,
         ownerIn: isPartyUser ? 0 : ownerIn,
-        paidToParties: paidOut,
-        netOwnerVsParties: isPartyUser ? 0 : ownerIn - paidOut,
+        paidToParties: isPartyUser ? paidOut : paidToNonOwnerParties,
+        netOwnerVsParties: isPartyUser
+          ? 0
+          : receivedFromOwner + receivedFromParties - paidToNonOwnerParties,
         partyPaidTotal,
         receivedFromOwner: isPartyUser ? 0 : receivedFromOwner,
         receivedFromParties,
